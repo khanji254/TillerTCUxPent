@@ -38,9 +38,21 @@ import zlib
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.dirname(SCRIPT_DIR)
 REGISTRY_FILE = os.path.join(SCRIPT_DIR, "fleet_registry.json")
+SECRETS_FILE = os.path.join(SCRIPT_DIR, "provisioning.secret.json")
 LOG_FILE = os.path.join(SCRIPT_DIR, "provisioned_fleet.csv")
 NVS_PARTITION_OFFSET = "0x9000"
 NVS_PARTITION_SIZE = 0x6000  # 24 KB
+
+
+def load_secrets():
+    """Load optional local provisioning secrets file (matched by *.secret.* in .gitignore)."""
+    if os.path.exists(SECRETS_FILE):
+        try:
+            with open(SECRETS_FILE, "r") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
 
 
 def load_registry():
@@ -64,8 +76,45 @@ def get_next_device_name(registry):
     return f"{prefix}{next_id:0{pad}d}"
 
 
-def generate_nvs_binary(device_name: str, prov_key="", prov_secret="", size=NVS_PARTITION_SIZE) -> bytes:
-    """Generates a standard ESP-IDF NVS v2 partition binary natively."""
+def esp_crc16_le(data: bytes, crc: int = 0) -> int:
+    """CRC-16-CCITT (little-endian, polynomial 0x8408, init 0x0000) matching ESP-IDF."""
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0x8408
+            else:
+                crc >>= 1
+    return crc
+
+
+def make_nvs_slot(ns_id: int, datatype: int, span: int, chunk_index: int, key: str, data_or_meta: bytes) -> bytes:
+    """Creates a standard 32-byte ESP-IDF NVS v2 slot with exact CRC32 integrity."""
+    k_bytes = key.encode("utf-8")[:15].ljust(16, b"\x00")
+    assert len(data_or_meta) == 8, f"Slot data must be exactly 8 bytes, got {len(data_or_meta)}"
+    pre_crc = struct.pack("<BBBB", ns_id, datatype, span, chunk_index)
+    post_crc = k_bytes + data_or_meta
+    crc = zlib.crc32(pre_crc + post_crc) & 0xFFFFFFFF
+    slot = pre_crc + struct.pack("<I", crc) + post_crc
+    return slot
+
+
+def generate_nvs_binary(
+    device_name: str,
+    prov_key: str = "",
+    prov_secret: str = "",
+    username: str = "",
+    password: str = "",
+    client_id: str = "",
+    prov_done: bool = False,
+    size: int = NVS_PARTITION_SIZE,
+) -> bytes:
+    """Generates a standard ESP-IDF NVS v2 partition binary natively.
+
+    Supports:
+      1. Dynamic Auto-Provisioning: Writes device_name, prov_key, prov_secret (prov_done=0).
+      2. Static Pre-Provisioning:   Writes username, password, client_id, device_name, and prov_done=1.
+    """
     bitmap = bytearray([0xFF] * 32)
 
     def set_slot(slot_idx, state=0b10):
@@ -80,61 +129,57 @@ def generate_nvs_binary(device_name: str, prov_key="", prov_secret="", size=NVS_
     slots = []
 
     # Namespace entry: "tcu_creds" -> namespace index 1
-    key_bytes = b"tcu_creds".ljust(16, b"\x00")
-    data = struct.pack("<B7x", 1)
-    crc = zlib.crc32(key_bytes + data) & 0xFFFFFFFF
-    header = struct.pack("<BBBB I", 0, 0x01, 1, 0xFF, crc)
-    slots.append(header + key_bytes + data)
+    # ns_id = 0, datatype = 0x01 (U8), span = 1, chunk_index = 0xFF
+    ns_data = struct.pack("<B7x", 1)
+    slots.append(make_nvs_slot(0, 0x01, 1, 0xFF, "tcu_creds", ns_data))
     set_slot(2)
 
     curr_slot = 3
 
-    def make_str_entry(ns_id, key_name, str_val):
+    def add_str_entry(ns_id: int, key_name: str, str_val: str):
         nonlocal curr_slot
         val_bytes = str_val.encode("utf-8") + b"\x00"
         val_len = len(val_bytes)
+        data_crc16 = esp_crc16_le(val_bytes)
         data_slots_count = (val_len + 31) // 32
         total_span = 1 + data_slots_count
 
-        # CRC16 (CCITT-FALSE)
-        crc = 0xFFFF
-        for byte in val_bytes:
-            crc ^= (byte << 8)
-            for _ in range(8):
-                if crc & 0x8000:
-                    crc = ((crc << 1) ^ 0x1021) & 0xFFFF
-                else:
-                    crc = (crc << 1) & 0xFFFF
-        data_crc16 = crc
-
-        k_bytes = key_name.encode("utf-8")[:15].ljust(16, b"\x00")
         entry_meta = struct.pack("<H H I", val_len, data_crc16, 0xFFFFFFFF)
-        padded_data = val_bytes.ljust(data_slots_count * 32, b"\xff")
-
-        entry_crc32 = zlib.crc32(k_bytes + entry_meta + padded_data) & 0xFFFFFFFF
-        slot_header = struct.pack("<BBBB I", ns_id, 0x21, total_span, 0xFF, entry_crc32)
-
-        out = [slot_header + k_bytes + entry_meta]
+        slots.append(make_nvs_slot(ns_id, 0x21, total_span, 0xFF, key_name, entry_meta))
         set_slot(curr_slot)
         curr_slot += 1
 
+        padded_data = val_bytes.ljust(data_slots_count * 32, b"\xff")
         for i in range(data_slots_count):
-            out.append(padded_data[i * 32 : (i + 1) * 32])
+            slots.append(padded_data[i * 32 : (i + 1) * 32])
             set_slot(curr_slot)
             curr_slot += 1
-        return out
+
+    def add_u8_entry(ns_id: int, key_name: str, val_u8: int):
+        nonlocal curr_slot
+        u8_data = struct.pack("<B7x", val_u8)
+        slots.append(make_nvs_slot(ns_id, 0x01, 1, 0xFF, key_name, u8_data))
+        set_slot(curr_slot)
+        curr_slot += 1
 
     # Write device_name
-    for s in make_str_entry(1, "device_name", device_name):
-        slots.append(s)
+    if device_name:
+        add_str_entry(1, "device_name", device_name)
 
-    # Write optional provisioning key/secret
+    # Write optional provisioning key/secret for auto-provisioning
     if prov_key:
-        for s in make_str_entry(1, "prov_key", prov_key):
-            slots.append(s)
+        add_str_entry(1, "prov_key", prov_key)
     if prov_secret:
-        for s in make_str_entry(1, "prov_secret", prov_secret):
-            slots.append(s)
+        add_str_entry(1, "prov_secret", prov_secret)
+
+    # Write static pre-provisioned credentials if supplied
+    if username:
+        add_str_entry(1, "username", username)
+        add_str_entry(1, "password", password if password is not None else "")
+        add_str_entry(1, "client_id", client_id if client_id else device_name)
+        add_u8_entry(1, "prov_done", 1)
+    elif prov_done:
+        add_u8_entry(1, "prov_done", 1)
 
     # Page Header (32 bytes)
     header_raw = struct.pack("<I I B 19s", 0xFFFFFFFE, 0, 0xFE, b"\xff" * 19)
@@ -278,9 +323,19 @@ def main():
     parser.add_argument("--port", type=str, default=None, help="Serial port (auto-detects if omitted)")
     parser.add_argument("--baud", type=int, default=460800, help="Flashing baud rate (default: 460800)")
     parser.add_argument("--full", action="store_true", help="Flash complete firmware stack + NVS")
+    secrets = load_secrets()
+    default_key = os.environ.get("TB_PROVISION_KEY", secrets.get("prov_key", ""))
+    default_secret = os.environ.get("TB_PROVISION_SECRET", secrets.get("prov_secret", ""))
+
     parser.add_argument("--esptool", type=str, default=None, help="Path to esptool.py / esptool executable")
-    parser.add_argument("--prov-key", type=str, default="", help="Optional ThingsBoard provisioning key for NVS")
-    parser.add_argument("--prov-secret", type=str, default="", help="Optional ThingsBoard provisioning secret for NVS")
+    parser.add_argument("--prov-key", type=str, default=default_key, help="ThingsBoard provisioning key for NVS (loaded from CLI, TB_PROVISION_KEY env, or tools/provisioning.secret.json)")
+    parser.add_argument("--prov-secret", type=str, default=default_secret, help="ThingsBoard provisioning secret for NVS (loaded from CLI, TB_PROVISION_SECRET env, or tools/provisioning.secret.json)")
+
+    # Direct static MQTT credential provisioning (bypasses cloud auto-provisioning)
+    parser.add_argument("--username", type=str, default="", help="ThingsBoard static MQTT username / access token")
+    parser.add_argument("--password", type=str, default="", help="ThingsBoard static MQTT password (optional)")
+    parser.add_argument("--client-id", type=str, default="", help="ThingsBoard static MQTT client ID (defaults to MAC if omitted)")
+    parser.add_argument("--prov-done", action="store_true", help="Mark provisioning as complete (prov_done=1)")
 
     args = parser.parse_args()
     registry = load_registry()
@@ -333,7 +388,20 @@ def main():
     print(f"[*] Target ESP32 MAC: {mac}")
 
     # Generate NVS binary
-    nvs_bin_data = generate_nvs_binary(device_name, args.prov_key, args.prov_secret)
+    client_id = args.client_id
+    if not client_id and mac != "UNKNOWN":
+        client_id = mac.replace(":", "").upper()
+
+    prov_done = args.prov_done or bool(args.username)
+    nvs_bin_data = generate_nvs_binary(
+        device_name=device_name,
+        prov_key=args.prov_key,
+        prov_secret=args.prov_secret,
+        username=args.username,
+        password=args.password,
+        client_id=client_id,
+        prov_done=prov_done,
+    )
 
     with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tmp_nvs:
         tmp_nvs.write(nvs_bin_data)

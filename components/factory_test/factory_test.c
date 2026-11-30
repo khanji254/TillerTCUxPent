@@ -445,6 +445,28 @@ static void test_modem(factory_test_result_t *r)
                         }
                     }
                     if (!creg_registered) {
+                        /* Check LTE EPS registration (+CEREG) for EG915N */
+                        char cereg_buf[128] = {0};
+                        if (send_at_command("AT+CEREG?", "+CEREG:", 1, 600, cereg_buf, sizeof(cereg_buf))) {
+                            int n = -1, stat = -1;
+                            char *cp = strstr(cereg_buf, "+CEREG:");
+                            if (cp) {
+                                if (sscanf(cp, "+CEREG: %d,%d", &n, &stat) == 2) {
+                                } else if (sscanf(cp, "+CEREG: %d", &n) == 1) {
+                                    stat = n; n = 0;
+                                }
+                            }
+                            printf("  [CEREG] poll %d: n=%d stat=%d\r\n",
+                                   poll + 1, n, stat);
+                            if (stat == 1 || stat == 5) {
+                                snprintf(creg_str, sizeof(creg_str),
+                                         "LTE stat=%d(%s)", stat,
+                                         stat == 1 ? "home" : "roaming");
+                                creg_registered = true;
+                            }
+                        }
+                    }
+                    if (!creg_registered) {
                         vTaskDelay(pdMS_TO_TICKS(CREG_POLL_MS));
                     }
                 }
@@ -473,6 +495,21 @@ static void test_modem(factory_test_result_t *r)
                     if (ok) {
                         if (strstr(raw_buf, "+CPIN: READY")) {
                             stage_ok = true;
+                        } else if (strstr(raw_buf, "SIM PIN")) {
+                            printf("  [MODEM] SIM locked (SIM PIN). Unlocking with PIN %s...\r\n", MODEM_SIM_PIN);
+                            char pin_cmd[32];
+                            snprintf(pin_cmd, sizeof(pin_cmd), "AT+CPIN=\"%s\"", MODEM_SIM_PIN);
+                            if (send_at_command(pin_cmd, "OK", 1, 5000, NULL, 0)) {
+                                vTaskDelay(pdMS_TO_TICKS(1500));
+                                memset(raw_buf, 0, sizeof(raw_buf));
+                                if (send_at_command("AT+CPIN?", "+CPIN: READY", 2, 3000, raw_buf, sizeof(raw_buf))) {
+                                    printf("  [MODEM] SIM unlocked successfully! (READY)\r\n");
+                                    stage_ok = true;
+                                    char clck_cmd[32];
+                                    snprintf(clck_cmd, sizeof(clck_cmd), "AT+CLCK=\"SC\",0,\"%s\"", MODEM_SIM_PIN);
+                                    send_at_command(clck_cmd, "OK", 1, 3000, NULL, 0);
+                                }
+                            }
                         } else if (strstr(raw_buf, "+CME ERROR") ||
                                    strstr(raw_buf, "ERROR")) {
                             /* CME error = SIM not present or not responding */

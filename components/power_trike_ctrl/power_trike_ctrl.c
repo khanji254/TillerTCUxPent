@@ -590,8 +590,10 @@ bool power_mgmt_check_modem_alive(void)
 {
     extern SemaphoreHandle_t uart_modem_mutex;
     if (!uart_modem_mutex) return false;
-    if (xSemaphoreTake(uart_modem_mutex, pdMS_TO_TICKS(2000)) != pdTRUE) {
-        return false;
+    /* If mutex is currently locked by another task running modem AT commands,
+     * the modem is actively communicating and alive. Do not false-trigger brownout. */
+    if (xSemaphoreTake(uart_modem_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return true;
     }
     bool ok = send_at_internal("AT", "OK", 2, 300);
     xSemaphoreGive(uart_modem_mutex);

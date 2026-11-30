@@ -92,6 +92,7 @@ extern "C" {
 #define BOARD_MODEM_DTR_PIN GPIO_NUM_42
 #define BOARD_MODEM_BAUD_RATE 115200
 #define BOARD_MODEM_BUF_SIZE 832
+#define BOARD_MODEM_SIM_PIN "3173"
 
 /* =========================================================================
  * QUECTEL EG915N MODEM — DEBUG UART (continuous NMEA GPS streaming)

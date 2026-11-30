@@ -417,24 +417,26 @@ esp_err_t gps_init(const gps_config_t *config)
         return ret;
     }
 
-    /* Install UART0 driver for NMEA streaming */
-    uart_config_t uart_cfg = {
-        .baud_rate  = BOARD_GPS_BAUD_RATE,
-        .data_bits  = UART_DATA_8_BITS,
-        .parity     = UART_PARITY_DISABLE,
-        .stop_bits  = UART_STOP_BITS_1,
-        .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
-        .source_clk = UART_SCLK_DEFAULT,
-    };
-    ESP_ERROR_CHECK(uart_driver_install(BOARD_GPS_UART_NUM,
-                                        BOARD_GPS_BUF_SIZE * 2,
-                                        0, 0, NULL, 0));
-    ESP_ERROR_CHECK(uart_param_config(BOARD_GPS_UART_NUM, &uart_cfg));
-    ESP_ERROR_CHECK(uart_set_pin(BOARD_GPS_UART_NUM,
-                                  BOARD_GPS_TX_PIN,
-                                  BOARD_GPS_RX_PIN,
-                                  UART_PIN_NO_CHANGE,
-                                  UART_PIN_NO_CHANGE));
+    /* Install UART0 driver for NMEA streaming if not already installed */
+    if (!uart_is_driver_installed(BOARD_GPS_UART_NUM)) {
+        uart_config_t uart_cfg = {
+            .baud_rate  = BOARD_GPS_BAUD_RATE,
+            .data_bits  = UART_DATA_8_BITS,
+            .parity     = UART_PARITY_DISABLE,
+            .stop_bits  = UART_STOP_BITS_1,
+            .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
+            .source_clk = UART_SCLK_DEFAULT,
+        };
+        ESP_ERROR_CHECK(uart_driver_install(BOARD_GPS_UART_NUM,
+                                            BOARD_GPS_BUF_SIZE * 2,
+                                            0, 0, NULL, 0));
+        ESP_ERROR_CHECK(uart_param_config(BOARD_GPS_UART_NUM, &uart_cfg));
+        ESP_ERROR_CHECK(uart_set_pin(BOARD_GPS_UART_NUM,
+                                      BOARD_GPS_TX_PIN,
+                                      BOARD_GPS_RX_PIN,
+                                      UART_PIN_NO_CHANGE,
+                                      UART_PIN_NO_CHANGE));
+    }
 
     /* Start background NMEA parsing task */
     BaseType_t created = xTaskCreatePinnedToCore(
@@ -461,17 +463,14 @@ esp_err_t gps_init(const gps_config_t *config)
 
 esp_err_t gps_get_latest_position(gps_position_t *position)
 {
-    if (!position || !gps_state.initialized) {
-		if(!gps_state.initialized){
-			ESP_LOGE(TAG_GPS, "GPS not initialized!");
-			gps_config_t cfg;
-	    	gps_get_default_config(&cfg);
-	    	if (gps_init(&cfg) != ESP_OK){return ESP_FAIL;};
-		}
-		
-		else if(!position){
-			return ESP_ERR_INVALID_ARG;
-		}
+    if (!position) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!gps_state.initialized) {
+        memset(position, 0, sizeof(gps_position_t));
+        position->fix   = GPS_FIX_NONE;
+        position->valid = false;
+        return ESP_ERR_INVALID_STATE;
     }
 
     /* Try the streaming cache first */
@@ -504,12 +503,9 @@ esp_err_t gps_get_latest_position(gps_position_t *position)
         if (strstr(nmea_buf, "+CME ERROR: 516")) {
             ESP_LOGD(TAG_GPS, "GPS polled: no fix yet (CME 516)");
         }
-        else if(strstr(nmea_buf,"+CME ERROR: 505")){
-			ESP_LOGE(TAG_GPS, "GPS not initialized!");
-			gps_config_t cfg;
-	    	gps_get_default_config(&cfg);
-	    	if (gps_init(&cfg) != ESP_OK){return ESP_FAIL;};
-		} else {
+        else if (strstr(nmea_buf, "+CME ERROR: 505")) {
+            ESP_LOGW(TAG_GPS, "GPS engine not turned on (CME 505)");
+        } else {
             ESP_LOGW(TAG_GPS, "GPS poll failed: %s", nmea_buf);
         }
         memset(position, 0, sizeof(gps_position_t));

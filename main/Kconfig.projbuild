@@ -48,4 +48,11 @@ menu "ThingsBoard Configuration"
         help
             0: Encrypts transport with TLS without verifying server CA.
             1: Full certificate verification requiring CA certificate loaded in modem NVRAM.
+
+    config MODEM_SIM_PIN
+        string "Modem SIM Card PIN (default: 3173)"
+        default "3173"
+        help
+            SIM card PIN for the Quectel cellular modem. If the SIM requests a PIN,
+            firmware will automatically unlock the SIM using AT+CPIN="<pin>".
 endmenu

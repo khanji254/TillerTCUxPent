@@ -370,6 +370,7 @@ rgb_alert_mode_t rgb_led_get_alert(void)
 const char *rgb_led_alert_to_str(rgb_alert_mode_t alert)
 {
     switch (alert) {
+        case ALERT_BOOT:            return "BOOT";
         case ALERT_NORMAL:          return "NORMAL";
         case ALERT_LOW_SOC_WARN:    return "LOW_SOC_WARN";
         case ALERT_LOW_SOC_CRIT:    return "LOW_SOC_CRIT";

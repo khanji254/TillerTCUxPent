@@ -51,7 +51,7 @@
  
 extern char deviceSerial[];
 char HUB_NAME[32]  = {0};
-char APN[32]       = "safaricom";
+char APN[32]       = "iot.safaricom.com";
  
 /* Runtime MQTT credential buffers — loaded from NVS or set during provision */
 char mqtt_username[TCU_CRED_MAX_LEN] = {0};
@@ -245,26 +245,41 @@ bool send_at_command(const char *command,
         bool     got_terminator = false;
         memset(local_response, 0, sizeof(local_response));
  
-/*        while ((esp_timer_get_time() - t0) < ((uint64_t)timeout_ms * 1000ULL)) {
-            uint8_t b;
-            if (uart_read_bytes(MODEM_UART_NUM, &b, 1,
-                                10 / portTICK_PERIOD_MS) > 0) {
-                if (idx < BUF_SIZE - 1)
-                    local_response[idx++] = (char)b;
-            }
-        }*/
+        bool is_async_mqtt = (strstr(command, "AT+QMTOPEN=") != NULL ||
+                              strstr(command, "AT+QMTCONN=") != NULL ||
+                              strstr(command, "AT+QMTSUB=")  != NULL ||
+                              strstr(command, "AT+QMTDISC=") != NULL);
+
 		while ((esp_timer_get_time() - t0) < ((uint64_t)timeout_ms * 1000ULL) && !got_terminator) {
 		    uint8_t b;
 		    if (uart_read_bytes(MODEM_UART_NUM, &b, 1, 10 / portTICK_PERIOD_MS) > 0) {
-		        if (idx < BUF_SIZE - 1)
+		        if (idx < BUF_SIZE - 1) {
 		            local_response[idx++] = (char)b;
-		        // Early exit if we have a complete response terminal
-		        if (
-					//strstr(local_response, "\r\nOK\r\n") ||
-		            strstr(local_response, "\r\nERROR\r\n") ||
-		            //strstr(local_response, "+CME ERROR") ||
-		            strstr(local_response, "POWERED DOWN")) {
-		            got_terminator = true;
+		            local_response[idx] = '\0';
+		        }
+
+		        if (!is_async_mqtt) {
+		            /* Standard synchronous AT commands terminate with OK, ERROR, or CME/CMS ERROR */
+		            if (strstr(local_response, "OK\r\n") ||
+		                strstr(local_response, "\r\nERROR\r\n") ||
+		                (strstr(local_response, "+CME ERROR:") && strchr(strstr(local_response, "+CME ERROR:"), '\n')) ||
+		                (strstr(local_response, "+CMS ERROR:") && strchr(strstr(local_response, "+CMS ERROR:"), '\n')) ||
+		                strstr(local_response, "POWERED DOWN") ||
+		                (expected_response && expected_response[0] == '>' && strchr(local_response, '>'))) {
+		                got_terminator = true;
+		            }
+		        } else {
+		            /* Asynchronous MQTT commands first ACK with OK\r\n, then return an async +QMT... URC */
+		            if ((expected_response && strstr(local_response, expected_response) && strchr(strstr(local_response, expected_response), '\n')) ||
+		                (strstr(command, "AT+QMTOPEN") && strstr(local_response, "+QMTOPEN:") && strchr(strstr(local_response, "+QMTOPEN:"), '\n')) ||
+		                (strstr(command, "AT+QMTCONN") && strstr(local_response, "+QMTCONN:") && strchr(strstr(local_response, "+QMTCONN:"), '\n')) ||
+		                (strstr(command, "AT+QMTSUB")  && strstr(local_response, "+QMTSUB:")  && strchr(strstr(local_response, "+QMTSUB:"), '\n')) ||
+		                (strstr(command, "AT+QMTDISC") && strstr(local_response, "+QMTDISC:") && strchr(strstr(local_response, "+QMTDISC:"), '\n')) ||
+		                strstr(local_response, "\r\nERROR\r\n") ||
+		                (strstr(local_response, "+CME ERROR:") && strchr(strstr(local_response, "+CME ERROR:"), '\n')) ||
+		                strstr(local_response, "POWERED DOWN")) {
+		                got_terminator = true;
+		            }
 		        }
 		    }
 		}        
@@ -811,8 +826,64 @@ bool check_mqtt_urc(void)
  * MODEM INIT / DEINIT
  * ========================================================================= */
 
+bool modem_check_and_unlock_sim(const char *pin)
+{
+    char resp[128] = {0};
+    if (!send_at_command("AT+CPIN?", "+CPIN:", 2, 3000, resp, sizeof(resp))) {
+        ESP_LOGW(TAG_GSM, "AT+CPIN? probe failed");
+        return false;
+    }
+
+    if (strstr(resp, "+CPIN: READY")) {
+        ESP_LOGI(TAG_GSM, "SIM card READY");
+        return true;
+    }
+
+    if (strstr(resp, "SIM PIN")) {
+        if (!pin || strlen(pin) == 0) {
+            ESP_LOGE(TAG_GSM, "SIM locked by PIN but no PIN configured!");
+            return false;
+        }
+        ESP_LOGI(TAG_GSM, "SIM locked (SIM PIN). Submitting configured PIN...");
+        char cmd[32];
+        snprintf(cmd, sizeof(cmd), "AT+CPIN=\"%s\"", pin);
+        char unlock_resp[128] = {0};
+        if (send_at_command(cmd, "OK", 1, 5000, unlock_resp, sizeof(unlock_resp))) {
+            vTaskDelay(pdMS_TO_TICKS(1500));
+            memset(resp, 0, sizeof(resp));
+            if (send_at_command("AT+CPIN?", "+CPIN: READY", 2, 3000, resp, sizeof(resp))) {
+                ESP_LOGI(TAG_GSM, "SIM unlocked successfully! (READY)");
+                /* Try to permanently disable PIN verification on this SIM card */
+                char clck_cmd[32];
+                snprintf(clck_cmd, sizeof(clck_cmd), "AT+CLCK=\"SC\",0,\"%s\"", pin);
+                if (send_at_command(clck_cmd, "OK", 1, 3000, NULL, 0)) {
+                    ESP_LOGI(TAG_GSM, "Permanently disabled SIM lock facility (AT+CLCK=SC,0)");
+                }
+                return true;
+            }
+        }
+        ESP_LOGE(TAG_GSM, "Failed to unlock SIM with PIN");
+        return false;
+    }
+
+    if (strstr(resp, "SIM PUK")) {
+        ESP_LOGE(TAG_GSM, "CRITICAL: SIM is PUK LOCKED! Manual PUK intervention required.");
+        return false;
+    }
+
+    ESP_LOGW(TAG_GSM, "SIM status unknown: %s", resp);
+    return false;
+}
+
 bool poweron_modem(void)
 {
+    /* If the modem is already responsive, no need to cycle PWRKEY */
+    if (send_at_command("AT", "OK", 2, 300, NULL, 0)) {
+        ESP_LOGI(TAG_GSM, "Modem already online");
+        modem_check_and_unlock_sim(MODEM_SIM_PIN);
+        return true;
+    }
+
     uart_init();
     vTaskDelay(pdMS_TO_TICKS(10));
     esp_rom_gpio_pad_select_gpio(PWR_PIN);
@@ -864,6 +935,7 @@ bool poweron_modem(void)
     for (int attempt = 0; attempt < 2; attempt++) {
         if (send_at_command("AT", "OK", RETRIES, CMD_DELAY_MS, NULL, 0)) {
             ESP_LOGI(TAG_GSM, "Modem online");
+            modem_check_and_unlock_sim(MODEM_SIM_PIN);
             return true;
         }
         ESP_LOGW(TAG_GSM, "Modem not responding (attempt %d)", attempt + 1);
@@ -927,6 +999,9 @@ static bool is_network_registered(void)
 
 bool activate_pdp(void)
 {
+    /* Ensure SIM card is unlocked and READY before waiting for network registration */
+    modem_check_and_unlock_sim(MODEM_SIM_PIN);
+
     bool registered = false;
     for (int attempt = 0; attempt < 30; attempt++) {
         if (is_network_registered()) {
@@ -945,6 +1020,9 @@ bool activate_pdp(void)
     char apncmd[60];
     snprintf(apncmd, sizeof(apncmd),
              "AT+QICSGP=1,1,\"%s\",\"\",\"\",1", APN);
+    char cgdcont[64];
+    snprintf(cgdcont, sizeof(cgdcont),
+             "AT+CGDCONT=1,\"IP\",\"%s\"", APN);
 
     for (int attempt = 0; attempt < RETRIES; attempt++) {
         /* Deactivate first in case a stale context exists */
@@ -953,9 +1031,10 @@ bool activate_pdp(void)
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
 
+        send_at_command(cgdcont, "OK", 2, 1000, NULL, 0);
         if (send_at_command(apncmd, "OK", RETRIES, CMD_DELAY_MS, NULL, 0) &&
             send_at_command("AT+QIACT=1", "OK", 1, 10000, NULL, 0)) {
-            ESP_LOGI(TAG_GSM, "PDP activated");
+            ESP_LOGI(TAG_GSM, "PDP activated (APN=%s)", APN);
             break;
         }
         if (attempt == RETRIES - 1) {
@@ -1037,6 +1116,8 @@ bool open_mqtts_with_creds(const char *client_id,
 #if MQTTS_ENABLED
     /* Configure Quectel EG915N SSL/TLS engine for encrypted MQTTS transport */
     ESP_LOGI(TAG_GSM, "Configuring modem hardware TLS for MQTTS (port %d)...", MQTT_PORT);
+    send_at_command("AT+QMTCFG=\"version\",0,4", "OK", 2, 2000, NULL, 0);
+    send_at_command("AT+QMTCFG=\"pdpcid\",0,1", "OK", 2, 2000, NULL, 0);
     send_at_command("AT+QMTCFG=\"ssl\",0,1,1", "OK", 2, 2000, NULL, 0);
     send_at_command("AT+QSSLCFG=\"sslversion\",1,4", "OK", 2, 2000, NULL, 0);
     send_at_command("AT+QSSLCFG=\"ciphersuite\",1,0xFFFF", "OK", 2, 2000, NULL, 0);
@@ -1046,6 +1127,8 @@ bool open_mqtts_with_creds(const char *client_id,
     send_at_command(sec_cmd, "OK", 2, 2000, NULL, 0);
 #else
     /* Plaintext unencrypted MQTT (SSL disabled) */
+    send_at_command("AT+QMTCFG=\"version\",0,4", "OK", 2, 2000, NULL, 0);
+    send_at_command("AT+QMTCFG=\"pdpcid\",0,1", "OK", 2, 2000, NULL, 0);
     send_at_command("AT+QMTCFG=\"ssl\",0,0", "OK", 2, 2000, NULL, 0);
 #endif
 
@@ -1073,6 +1156,19 @@ bool open_mqtts_with_creds(const char *client_id,
             } else {
                 ESP_LOGW(TAG_GSM, "QMTOPEN attempt %d failed: %s",
                          attempt + 1, open_buf);
+                /* If PDP dropped (+QMTOPEN: 0,3 or pdpdeact), toggle APN and reactivate */
+                if (strstr(open_buf, "+QMTOPEN: 0,3") || strstr(open_buf, "pdpdeact")) {
+                    ESP_LOGW(TAG_GSM, "PDP deactivation detected during QMTOPEN — reactivating data bearer");
+                    if (strcmp(APN, "safaricom") == 0) {
+                        strncpy(APN, "safaricomiot", sizeof(APN) - 1);
+                        ESP_LOGW(TAG_GSM, "Toggling to fallback APN: %s", APN);
+                    } else if (strcmp(APN, "safaricomiot") == 0) {
+                        strncpy(APN, "safaricom", sizeof(APN) - 1);
+                        ESP_LOGW(TAG_GSM, "Toggling to fallback APN: %s", APN);
+                    }
+                    send_at_command("AT+QIDEACT=1", "OK", 2, 3000, NULL, 0);
+                    activate_pdp();
+                }
                 /* Close any partial connection before retry */
                 send_at_command("AT+QMTCLOSE=0", "OK", 2, 5000, NULL, 0);
                 vTaskDelay(pdMS_TO_TICKS(2000));
@@ -1619,6 +1715,8 @@ void check_mqtt_link_status(void)
 
 bool configure_mqtt_settings(void)
 {
+    send_at_command("AT+QMTCFG=\"version\",0,4", "OK", RETRIES, CMD_DELAY_MS, NULL, 0);
+    send_at_command("AT+QMTCFG=\"pdpcid\",0,1", "OK", RETRIES, CMD_DELAY_MS, NULL, 0);
     return send_at_command("AT+QMTCFG=\"recv/mode\",0,1,1", "OK",
                            RETRIES, CMD_DELAY_MS, NULL, 0);
 }

@@ -61,6 +61,13 @@ extern "C" {
 #define PWR_PIN              BOARD_MODEM_PWR_PIN
 #define QUECTEL_BAUDRATE     BOARD_MODEM_BAUD_RATE
 #define BUF_SIZE             BOARD_MODEM_BUF_SIZE
+#ifndef MODEM_SIM_PIN
+#ifdef CONFIG_MODEM_SIM_PIN
+#define MODEM_SIM_PIN        CONFIG_MODEM_SIM_PIN
+#else
+#define MODEM_SIM_PIN        BOARD_MODEM_SIM_PIN
+#endif
+#endif
  
 #define TAG_GSM              "MODEM"
  
@@ -242,6 +249,9 @@ bool send_at_command(const char *command,
  * @return true on successful acknowledgement, false otherwise.
  */
 bool mqtt_publish_topic_payload(const char *topic, const char *payload);
+
+/** @brief Check SIM status and unlock with PIN if locked. */
+bool modem_check_and_unlock_sim(const char *pin);
 
 /** @brief Power on modem and verify AT communication. */
 bool poweron_modem(void);

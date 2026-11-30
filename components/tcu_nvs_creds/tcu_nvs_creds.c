@@ -21,6 +21,9 @@
 #define CONFIG_TB_PROVISION_SECRET ""
 #endif
 
+#define DEFAULT_TB_PROVISION_KEY    "c1mtrworzsysp7vrth4z"
+#define DEFAULT_TB_PROVISION_SECRET "30irfv1tah0d5on6b1tx"
+
 #define TAG "NVS_CREDS"
 
 /* =========================================================================
@@ -279,16 +282,19 @@ esp_err_t tcu_nvs_get_provisioning_credentials(char *key, size_t key_len,
         }
     }
 
-    /* 2. Fall back to Kconfig */
-    if (strlen(CONFIG_TB_PROVISION_KEY) > 0 && strlen(CONFIG_TB_PROVISION_SECRET) > 0) {
-        strncpy(key, CONFIG_TB_PROVISION_KEY, key_len - 1);
-        strncpy(secret, CONFIG_TB_PROVISION_SECRET, secret_len - 1);
+    /* 2. Fall back to Kconfig or default profile credentials */
+    const char *k = (strlen(CONFIG_TB_PROVISION_KEY) > 0) ? CONFIG_TB_PROVISION_KEY : DEFAULT_TB_PROVISION_KEY;
+    const char *s = (strlen(CONFIG_TB_PROVISION_SECRET) > 0) ? CONFIG_TB_PROVISION_SECRET : DEFAULT_TB_PROVISION_SECRET;
+
+    if (strlen(k) > 0 && strlen(s) > 0) {
+        strncpy(key, k, key_len - 1);
+        strncpy(secret, s, secret_len - 1);
         key[key_len - 1] = '\0';
         secret[secret_len - 1] = '\0';
-        ESP_LOGI(TAG, "Provisioning credentials retrieved from Kconfig / build config");
+        ESP_LOGI(TAG, "Provisioning credentials retrieved from build configuration");
         return ESP_OK;
     }
 
-    ESP_LOGW(TAG, "No provisioning credentials found in NVS or Kconfig");
+    ESP_LOGW(TAG, "No provisioning credentials found in NVS or build config");
     return ESP_ERR_NOT_FOUND;
 }
