@@ -54,14 +54,15 @@ extern "C" {
 /* =========================================================================
  * RS-485 MUX — MC74HC4052ADG Dual 4-Channel Analog Multiplexer (TCU Gen 2.1)
  * =========================================================================
- * The mux routes the single RS-485 UART to one of three battery lines.
+ * The mux routes the single RS-485 UART to two JK-BMS battery lines and one
+ * WINDCON motor controller line.
  * TX → GPIO12, RX ← GPIO13 (shared through the mux).
  * Channel select pins A (GPIO39) and B (GPIO40):
  *
- *   A=0, B=0  →  Battery 1
- *   A=1, B=0  →  Battery 2
- *   A=0, B=1  →  Battery 3
- *   A=1, B=1  →  Unused
+ *   A=0, B=0  →  Battery 1 (BMS_BATTERY_1)
+ *   A=1, B=0  →  Battery 2 (BMS_BATTERY_2)
+ *   A=0, B=1  →  WINDCON Motor Controller (BOARD_MOTOR_RS485_CHANNEL)
+ *   A=1, B=1  →  Idle / All channels disconnected
  * ========================================================================= */
 
 #define BOARD_RS485_UART_NUM UART_NUM_1
@@ -71,6 +72,11 @@ extern "C" {
 
 #define BOARD_MUX_SEL_A_PIN GPIO_NUM_39
 #define BOARD_MUX_SEL_B_PIN GPIO_NUM_40
+
+/** Mux channel indices and select line levels for WINDCON motor controller */
+#define BOARD_MOTOR_RS485_CHANNEL 2
+#define BOARD_MOTOR_MUX_SEL_A     0
+#define BOARD_MOTOR_MUX_SEL_B     1
 
 /* =========================================================================
  * QUECTEL EG915N MODEM — MAIN UART (AT commands + MQTT) (TCU Gen 2.1)

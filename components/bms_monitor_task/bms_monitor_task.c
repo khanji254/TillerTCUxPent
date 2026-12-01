@@ -10,6 +10,7 @@
 #include "bms_rs485_mux.h"
 #include "jkbms_serial_storage.h"
 #include "jk_bms.h"
+#include "windcon_motor.h"
 #include "rgb_led.h"
 #include "trike_sensors.h"
 #include "board_config.h"
@@ -29,7 +30,7 @@
  * TASK CONFIGURATION
  * ========================================================================= */
 
-#define BMS_MONITOR_TASK_STACK  4096
+#define BMS_MONITOR_TASK_STACK  6144
 #define BMS_MONITOR_TASK_PRIO   5
 #define BMS_MONITOR_TASK_CORE   0
 
@@ -272,6 +273,21 @@ static void bms_monitor_task(void *pvParameters)
                      esp_err_to_name(imu_ret),
                      current_motion ? "YES" : "NO");
         }
+
+#ifdef CONFIG_WINDCON_MOTOR_ENABLED
+        windcon_telemetry_t motor_tmp;
+        if (windcon_motor_poll(&motor_tmp) == ESP_OK) {
+            ESP_LOGD(TAG,
+                     "[MOTOR] V=%.0fV I=%.0fA RPM=%.0f Spd=%.2fkm/h Tdrv=%.0fC Tmot=%.0fC SOC=%.0f%%",
+                     (double)motor_tmp.bus_voltage_v,
+                     (double)motor_tmp.bus_current_a,
+                     (double)motor_tmp.speed_rpm,
+                     (double)motor_tmp.road_speed_kmh,
+                     (double)motor_tmp.driver_temp_c,
+                     (double)motor_tmp.motor_temp_c,
+                     (double)motor_tmp.battery_soc_pct);
+        }
+#endif
 
         uint32_t elapsed_ms = (uint32_t)((esp_timer_get_time() - cycle_start_us) / 1000);
         if (elapsed_ms < BMS_READ_INTERVAL_MS) {

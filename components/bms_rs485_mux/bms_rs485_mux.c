@@ -11,10 +11,13 @@
 #include "rgb_led.h"
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_log.h"
 
 #define TAG "BMS_MUX"
+
+static SemaphoreHandle_t s_rs485_bus_mutex = NULL;
 
 /* =========================================================================
  * MUX CHANNEL TABLE
@@ -53,6 +56,13 @@ static const mux_channel_t MUX_CHANNELS[BMS_BATTERY_COUNT] = {
 
 void bms_rs485_mux_init(void)
 {
+    if (s_rs485_bus_mutex == NULL) {
+        s_rs485_bus_mutex = xSemaphoreCreateMutex();
+        if (s_rs485_bus_mutex == NULL) {
+            ESP_LOGE(TAG, "Failed to create shared RS-485 bus mutex");
+        }
+    }
+
     gpio_config_t io_conf = {
         .pin_bit_mask = (1ULL << BOARD_MUX_SEL_A_PIN) |
                         (1ULL << BOARD_MUX_SEL_B_PIN),
@@ -69,6 +79,25 @@ void bms_rs485_mux_init(void)
 
     ESP_LOGI(TAG, "RS-485 MUX initialised (A=IO%d B=IO%d) — all channels idle",
              BOARD_MUX_SEL_A_PIN, BOARD_MUX_SEL_B_PIN);
+}
+
+esp_err_t bms_rs485_bus_lock(TickType_t timeout_ticks)
+{
+    if (s_rs485_bus_mutex == NULL) {
+        ESP_LOGE(TAG, "RS-485 bus mutex not initialised (call bms_rs485_mux_init first)");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (xSemaphoreTake(s_rs485_bus_mutex, timeout_ticks) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    return ESP_OK;
+}
+
+void bms_rs485_bus_unlock(void)
+{
+    if (s_rs485_bus_mutex != NULL) {
+        xSemaphoreGive(s_rs485_bus_mutex);
+    }
 }
 
 void bms_rs485_disable_all(void)
@@ -120,4 +149,23 @@ esp_err_t bms_rs485_switch_to_battery(bms_battery_id_t battery_id)
     vTaskDelay(pdMS_TO_TICKS(5));
 
     return bms_rs485_enable_battery(battery_id);
+}
+
+esp_err_t bms_rs485_switch_to_motor(void)
+{
+    /* Disconnect all channels first to prevent bus contention */
+    bms_rs485_disable_all();
+    vTaskDelay(pdMS_TO_TICKS(5));
+
+    gpio_set_level(BOARD_MUX_SEL_A_PIN, BOARD_MOTOR_MUX_SEL_A);
+    gpio_set_level(BOARD_MUX_SEL_B_PIN, BOARD_MOTOR_MUX_SEL_B);
+
+    /* Conservative settle margin for analog mux + RS-485 transceiver */
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    ESP_LOGD(TAG, "MUX → Motor Controller ch%d (A=%d B=%d)",
+             MOTOR_CTRL_CHANNEL,
+             BOARD_MOTOR_MUX_SEL_A,
+             BOARD_MOTOR_MUX_SEL_B);
+    return ESP_OK;
 }

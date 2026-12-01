@@ -1,0 +1,57 @@
+menu "WINDCON Motor Controller Configuration"
+
+    config WINDCON_MOTOR_ENABLED
+        bool "Enable WINDCON Motor Controller RS-485 Polling"
+        default y
+        help
+            Enables periodic Modbus ASCII polling of the WINDCON motor
+            controller over the repurposed 3rd RS-485 MUX channel (A=0, B=1).
+
+    config WINDCON_STATION_ADDR
+        int "WINDCON Modbus ASCII Station Address"
+        range 1 247
+        default 1
+        depends on WINDCON_MOTOR_ENABLED
+        help
+            Modbus ASCII slave/station address of the WINDCON motor controller
+            (default: 1).
+
+    choice WINDCON_UART_PARITY_CHOICE
+        prompt "WINDCON Modbus ASCII UART Parity"
+        default WINDCON_PARITY_EVEN
+        depends on WINDCON_MOTOR_ENABLED
+        help
+            Parity setting used with 7 data bits and 1 stop bit (7x1) during
+            WINDCON motor controller transactions. Standard Modbus ASCII uses
+            7E1 (even parity).
+
+        config WINDCON_PARITY_EVEN
+            bool "Even parity (7E1)"
+
+        config WINDCON_PARITY_NONE
+            bool "No parity (7N1)"
+
+        config WINDCON_PARITY_ODD
+            bool "Odd parity (7O1)"
+    endchoice
+
+    config WINDCON_READ_TIMEOUT_MS
+        int "WINDCON per-register response timeout (ms)"
+        range 50 2000
+        default 200
+        depends on WINDCON_MOTOR_ENABLED
+        help
+            Maximum time to wait for a complete Modbus ASCII response frame
+            for a single register read.
+
+    config WINDCON_STALE_TIMEOUT_MS
+        int "WINDCON telemetry staleness timeout (ms)"
+        range 1000 120000
+        default 10000
+        depends on WINDCON_MOTOR_ENABLED
+        help
+            Cached motor telemetry older than this threshold (or from an offline
+            controller) is considered stale and omitted from ThingsBoard updates.
+
+endmenu
+

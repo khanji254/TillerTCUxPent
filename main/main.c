@@ -25,12 +25,14 @@
 #include <inttypes.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 
 #include "Quectel_gps.h"
 #include "Quectel_mqtt.h"
 #include "bms_monitor_task.h"
 #include "bms_monitor_types.h"
+#include "bms_rs485_mux.h"
 #include "board_config.h"
 #include "factory_test.h"
 #include "lsm6dsox.h"
@@ -40,6 +42,7 @@
 #include "tcu_wifi_ap.h"
 #include "trike_sensors.h"
 #include "version.h"
+#include "windcon_motor.h"
 
 #define TAG "MAIN"
 
@@ -421,6 +424,48 @@ char *create_metadata_payload(float shunt_snapshot_a, float *shunt_max_out) {
 	cJSON_AddNumberToObject(root, "P_bms_pass2_ms",
 							bms_monitor_get_last_pass2_ms());
 
+	/* WINDCON motor controller telemetry (RS-485 Modbus ASCII) */
+	windcon_telemetry_t motor = {0};
+	bool motor_fresh = false;
+	bool motor_seen = windcon_motor_get_telemetry(&motor, &motor_fresh);
+	bool motor_active = motor_seen && motor_fresh;
+	cJSON_AddBoolToObject(root, "motor_online", motor_active);
+
+	if (motor_active) {
+		static const struct {
+			uint8_t bit;
+			const char *key;
+			size_t offset;
+			int dp;
+		} motor_fields[] = {
+			{WINDCON_VALID_DRIVER_TEMP, "motor_driver_temp_c",
+			 offsetof(windcon_telemetry_t, driver_temp_c), 1},
+			{WINDCON_VALID_MOTOR_TEMP, "motor_temp_c",
+			 offsetof(windcon_telemetry_t, motor_temp_c), 1},
+			{WINDCON_VALID_SPEED_FEEDBACK, "motor_speed_rpm",
+			 offsetof(windcon_telemetry_t, speed_rpm), 0},
+			{WINDCON_VALID_CURRENT_FEEDBACK, "motor_current_a",
+			 offsetof(windcon_telemetry_t, current_feedback_a), 1},
+			{WINDCON_VALID_BUS_VOLTAGE, "motor_bus_voltage_v",
+			 offsetof(windcon_telemetry_t, bus_voltage_v), 1},
+			{WINDCON_VALID_BATTERY_SOC, "motor_soc_pct",
+			 offsetof(windcon_telemetry_t, battery_soc_pct), 0},
+			{WINDCON_VALID_BUS_CURRENT, "motor_bus_current_a",
+			 offsetof(windcon_telemetry_t, bus_current_a), 1},
+			{WINDCON_VALID_ROAD_SPEED, "motor_road_speed_kmh",
+			 offsetof(windcon_telemetry_t, road_speed_kmh), 2},
+		};
+		for (size_t i = 0; i < sizeof(motor_fields) / sizeof(motor_fields[0]);
+			 i++) {
+			if (motor.valid_mask & motor_fields[i].bit) {
+				const float *val =
+					(const float *)((const uint8_t *)&motor +
+									motor_fields[i].offset);
+				add_float(root, motor_fields[i].key, *val, motor_fields[i].dp);
+			}
+		}
+	}
+
 	/* Firmware and hardware version */
 	cJSON_AddStringToObject(root, "fw", FW_VERSION_STR);
 	cJSON_AddStringToObject(root, "hw", HW_VERSION_STR);
@@ -440,8 +485,9 @@ char *create_metadata_payload(float shunt_snapshot_a, float *shunt_max_out) {
  *
  * RS-485 half-duplex mode is used.  The MC74HC4052ADG MUX handles bus
  * routing; the UART driver handles TX/RX direction automatically.
+ * Default framing is 115200 8N1 (for JK-BMS Modbus RTU); windcon_motor
+ * temporarily switches to 7E1 under the shared RS-485 bus lock.
  */
-#if 0  /* RS-485 disabled - shunt only mode */
 static void rs485_uart_init(void)
 {
     uart_config_t cfg = {
@@ -469,6 +515,7 @@ static void rs485_uart_init(void)
              BOARD_RS485_RX_PIN);
 }
 
+#if 0  /* Unused while BMS remains in shunt-only mode */
 static int rs485_write(const uint8_t *data, const uint16_t len)
 {
     int n = uart_write_bytes(BOARD_RS485_UART_NUM, data, len);
@@ -482,7 +529,7 @@ static int rs485_read(uint8_t *dst, uint16_t len)
     return uart_read_bytes(BOARD_RS485_UART_NUM, dst, len,
                            pdMS_TO_TICKS(50));
 }
-#endif /* RS-485 disabled - shunt only mode */
+#endif
 
 /* =========================================================================
  * VOLTAGE ANOMALY CHECK
@@ -884,6 +931,27 @@ static void diag_log_task(void *pvParameters) {
 		ESP_LOGI(TAG, "[BATTERY] Shunt-only mode: I=%.3fA I_max=%.3fA",
 				 diag_shunt_a, diag_shunt_max_a);
 
+		/* --- WINDCON Motor Controller --- */
+		windcon_telemetry_t motor_diag = {0};
+		bool motor_diag_fresh = false;
+		if (windcon_motor_get_telemetry(&motor_diag, &motor_diag_fresh) &&
+			motor_diag_fresh) {
+			ESP_LOGI(TAG,
+					 "[MOTOR] ONLINE V=%.0fV I_bus=%.0fA I_mot=%.0fA "
+					 "RPM=%.0f Spd=%.2fkm/h Tdrv=%.0fC Tmot=%.0fC SOC=%.0f%%",
+					 (double)motor_diag.bus_voltage_v,
+					 (double)motor_diag.bus_current_a,
+					 (double)motor_diag.current_feedback_a,
+					 (double)motor_diag.speed_rpm,
+					 (double)motor_diag.road_speed_kmh,
+					 (double)motor_diag.driver_temp_c,
+					 (double)motor_diag.motor_temp_c,
+					 (double)motor_diag.battery_soc_pct);
+		} else {
+			ESP_LOGD(TAG, "[MOTOR] OFFLINE/STALE (polls=%" PRIu32 " ok=%" PRIu32 ")",
+					 motor_diag.poll_count, motor_diag.ok_count);
+		}
+
 		/* --- GPS --- */
 		gps_position_t gps;
 		memset(&gps, 0, sizeof(gps));
@@ -1063,7 +1131,12 @@ void app_main(void) {
 	power_mgmt_get_reset_reason(reset_reason, sizeof(reset_reason));
 	ESP_LOGI(TAG, "Reset reason: %s", reset_reason);
 
-	/* RS-485 UART disabled - shunt only mode */
+	/* RS-485 MUX + UART1 + WINDCON motor controller driver */
+	bms_rs485_mux_init();
+	rs485_uart_init();
+	if (windcon_motor_init() != ESP_OK) {
+		ESP_LOGW(TAG, "WINDCON motor driver init failed");
+	}
 	uart_modem_mutex_init();
 
 	/* Battery monitoring task (shunt-only mode) */

@@ -40,7 +40,8 @@ set(COMPONENT_DIR_PERIPHERALS
     components/rgb_led
     components/lis3dhtr
     components/lsm6dsox
-    components/factory_test   
+    components/factory_test
+    components/windcon_motor
 )
 
 # TCU Board Configurations
