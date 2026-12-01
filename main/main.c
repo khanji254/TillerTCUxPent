@@ -33,6 +33,10 @@
 #include "bms_monitor_types.h"
 #include "board_config.h"
 #include "factory_test.h"
+#include "rs485_raw_test.h"
+
+/* Set to 1 on the rs485-unit-test branch to run the standalone RS-485 raw streamer */
+#define RS485_RAW_UNIT_TEST_MODE 1
 #include "lsm6dsox.h"
 #include "power_trike_ctrl.h"
 #include "rgb_led.h"
@@ -986,6 +990,11 @@ void app_main(void) {
 	ESP_LOGI(TAG, "  FW: %s   HW: %s", FW_VERSION_STR, HW_VERSION_STR);
 	ESP_LOGI(TAG, "  Built: %s %s", FW_BUILD_DATE, FW_BUILD_TIME);
 	ESP_LOGI(TAG, "========================================");
+
+#if RS485_RAW_UNIT_TEST_MODE
+	rs485_raw_test_run();
+	return;
+#endif
 
 	/* NVS */
 	esp_err_t ret = nvs_flash_init();

@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c"
+    SRCS "main.c" "rs485_raw_test.c"
     INCLUDE_DIRS "."
     PRIV_REQUIRES
         freertos driver esp_driver_gpio esp_driver_uart esp_driver_i2c nvs_flash esp_system esp_timer
