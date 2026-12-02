@@ -35,6 +35,7 @@
 #define BITMAP_BYTES         (MAX_BLOCKS / 8)
 #define LOST_AFTER_CYCLES    8      /* consecutive all-fail cycles => re-discover */
 #define STATUS_EVERY_CYCLES  25
+#define STREAM_LIVE_DATA     1      /* 1 = print each stored sample live on serial */
 #define FW_FORMAT_VERSION    1
 
 typedef struct __attribute__((packed)) {
@@ -200,6 +201,67 @@ static int sample_cycle(void)
     return fails;
 }
 
+#if STREAM_LIVE_DATA
+static bool sample_get_word(uint16_t addr, uint16_t *out)
+{
+    const uint8_t  *bitmap = &s_sample[12];
+    const uint16_t *words  = (const uint16_t *)&s_sample[SAMPLE_HDR_BYTES];
+    int idx = 0;
+
+    for (int b = 0; b < s_nblocks; b++) {
+        uint16_t start = s_blocks[b].addr;
+        uint16_t cnt   = s_blocks[b].count;
+        if (addr >= start && addr < (uint16_t)(start + cnt)) {
+            if ((bitmap[b / 8] >> (b % 8)) & 1u) return false;
+            *out = words[idx + (addr - start)];
+            return true;
+        }
+        idx += cnt;
+    }
+    return false;
+}
+
+static void stream_sample(uint32_t seq, int fails)
+{
+    uint64_t up_us = 0;
+    memcpy(&up_us, &s_sample[0], 8);
+
+    uint16_t vbus = 0, soc = 0, ctemp = 0, mtemp = 0, thr = 0, brk = 0;
+    uint16_t flt = 0, stat = 0, io = 0, road = 0, ibus = 0, spd = 0, imot = 0;
+
+    sample_get_word(0x100D, &vbus);
+    sample_get_word(0x100E, &soc);
+    sample_get_word(0x1010, &ctemp);
+    sample_get_word(0x1011, &mtemp);
+    sample_get_word(0x1012, &thr);
+    sample_get_word(0x1013, &flt);
+    sample_get_word(0x1014, &stat);
+    sample_get_word(0x1015, &io);
+    sample_get_word(0x1017, &brk);
+    sample_get_word(0x101C, &road);
+    sample_get_word(0x1051, &ibus);
+    sample_get_word(0x10BC, &spd);
+    sample_get_word(0x10BE, &imot);
+
+    bool locked = (io & 0x0800u) != 0;
+    bool park   = (io & 0x0300u) != 0;
+    bool fwd    = (io & 0x0010u) != 0;
+    bool rev    = (io & 0x0008u) != 0;
+    const char *gear = park ? "PARK" : ((fwd == rev) ? "NEUT" : (rev ? "REV" : "FWD"));
+
+    ESP_LOGI(TAG,
+             "[#%" PRIu32 " %.2fs] %s/%s | THR:%dmV BRK:%dmV | SPD:%drpm(%.2fkm/h) | "
+             "V:%.1fV SOC:%u%% Ib:%.1fA Im:%.1fA | T:%d/%dC | Stat:0x%04X IO:0x%04X FLT:%u (fail=%d)",
+             seq, (double)up_us / 1e6,
+             locked ? "LOCK" : "UNLK", gear,
+             (int16_t)thr, (int16_t)brk,
+             (int16_t)spd, road * 0.01f,
+             vbus * 0.1f, soc, (int16_t)ibus * 0.1f, (int16_t)imot * 0.1f,
+             (int16_t)ctemp, (int16_t)mtemp,
+             stat, io, flt, fails);
+}
+#endif
+
 void app_main(void)
 {
     leds_init();
@@ -263,6 +325,9 @@ void app_main(void)
                 if (e != ESP_OK) {
                     gpio_set_level(PIN_LED_RED, (cycles & 1) ? 1 : 0);
                 }
+#if STREAM_LIVE_DATA
+                stream_sample(cycles + 1, fails);
+#endif
             }
 
             uint32_t dur_ms = *(uint32_t *)&s_sample[8] / 1000;

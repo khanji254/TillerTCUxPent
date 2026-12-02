@@ -27,6 +27,10 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# Set to True (or pass --erase on CLI) to wipe the TCU datalog partition after extraction.
+# When False, stored flash data is preserved on the TCU.
+ERASE_AFTER_EXTRACT = False
+
 SECTOR = 4096
 SEC_MAGIC = 0x474C4457
 SEC_XOR = 0xC3A55A3C
@@ -66,12 +70,15 @@ def find_esptool(user_path):
         return [sys.executable, "-m", "esptool"]
     except ImportError:
         pass
-    cands = []
     for root in (os.environ.get("PLATFORMIO_CORE_DIR"), r"C:\pio", os.path.expanduser("~/.platformio")):
-        if root:
-            cands += glob.glob(os.path.join(root, "packages", "tool-esptoolpy", "esptool.py"))
-    if cands:
-        return [sys.executable, cands[0]]
+        if not root:
+            continue
+        esptool_py = os.path.join(root, "packages", "tool-esptoolpy", "esptool.py")
+        if os.path.exists(esptool_py):
+            pio_py = os.path.join(root, "penv", "Scripts", "python.exe")
+            if not os.path.exists(pio_py):
+                pio_py = os.path.join(root, "penv", "bin", "python")
+            return [pio_py if os.path.exists(pio_py) else sys.executable, esptool_py]
     sys.exit("esptool not found: pip install esptool, or pass --esptool <path to esptool.py>")
 
 
@@ -238,18 +245,130 @@ def write_csv(path, samples, anchors):
 
 # ------------------------------------------------------------------- flash
 
-def read_flash(args, off, size, out_bin):
-    cmd = find_esptool(args.esptool) + ["--chip", "esp32s3", "--port", args.port, "--baud", str(args.baud),
-                                        "read_flash", hex(off), hex(size), out_bin]
+def run_esptool(args, esptool_args):
+    if not args.esptool:
+        try:
+            import esptool
+            print("esptool " + " ".join(esptool_args))
+            esptool.main(esptool_args)
+            return
+        except ImportError:
+            if getattr(sys, "frozen", False):
+                sys.exit("Bundled esptool module missing.")
+    cmd = find_esptool(args.esptool) + esptool_args
     print(" ".join(cmd))
     subprocess.check_call(cmd)
+
+
+def auto_detect_port():
+    try:
+        from serial.tools import list_ports
+        ports = list(list_ports.comports())
+        esp_ports = [p.device for p in ports if p.vid == 0x303A]
+        if len(esp_ports) == 1:
+            print(f"Auto-detected ESP32-S3 on {esp_ports[0]}")
+            return esp_ports[0]
+        if getattr(sys, "frozen", False) and sys.stdin and sys.stdin.isatty():
+            if ports:
+                print("Available COM ports:")
+                for p in ports:
+                    print(f"  {p.device} - {p.description}")
+            chosen = input("Enter TCU COM port (default COM19): ").strip()
+            return chosen or "COM19"
+    except Exception:
+        pass
+    return "COM19"
+
+
+def _sec_hdr_valid(hdr):
+    if len(hdr) < 16:
+        return False
+    magic, seq, boot, check = struct.unpack_from("<IIII", hdr, 0)
+    return magic == SEC_MAGIC and check == (magic ^ seq ^ boot ^ SEC_XOR) & 0xFFFFFFFF
+
+
+def _find_used_sectors(esp, off, total_sectors):
+    """Binary-search the count of written sectors (12 x 16-byte reads, <0.5s)."""
+    if total_sectors <= 0:
+        return 0
+    if _sec_hdr_valid(esp.read_flash(off + (total_sectors - 1) * SECTOR, 16)):
+        return total_sectors  # ring buffer wrapped
+    if not _sec_hdr_valid(esp.read_flash(off, 16)):
+        return 0  # partition empty
+    lo, hi = 0, total_sectors - 1
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if _sec_hdr_valid(esp.read_flash(off + mid * SECTOR, 16)):
+            lo = mid
+        else:
+            hi = mid
+    return lo + 1
+
+
+def _progress_cb(progress, length):
+    pct = int(progress * 100 // length) if length else 100
+    print(f"\r  {progress} / {length} bytes ({pct}%)", end="", flush=True)
+
+
+def smart_flash_op(args, off, size, do_read, do_erase, out_bin):
+    """Fast single-session read and/or erase using esptool's Python API."""
+    if not args.esptool:
+        try:
+            import esptool
+            import esptool.cmds as cmds
+            esp = cmds.detect_chip(port=args.port, baud=115200, connect_mode="default_reset")
+            try:
+                esp = esp.run_stub()
+                esp.change_baud(args.baud)
+                total_sectors = size // SECTOR
+                if args.full:
+                    used = total_sectors
+                    print(f"Full mode: {used} sectors ({size} bytes)")
+                else:
+                    print("Scanning for last written sector...", end=" ", flush=True)
+                    used = _find_used_sectors(esp, off, total_sectors)
+                    print(f"found {used}/{total_sectors} used sectors ({used * SECTOR} bytes)")
+
+                read_bytes = used * SECTOR
+                if do_read:
+                    if used == 0:
+                        open(out_bin, "wb").write(b"")
+                        print("Log partition is empty (0 written sectors).")
+                    else:
+                        print(f"Reading {read_bytes} bytes at {hex(off)}...")
+                        data = esp.read_flash(off, read_bytes, _progress_cb)
+                        print()
+                        open(out_bin, "wb").write(data)
+                if do_erase:
+                    if used == 0:
+                        print("Log partition is already empty - nothing to erase.")
+                    else:
+                        print(f"Erasing {used} sectors ({read_bytes} bytes) at {hex(off)}...")
+                        esp.erase_region(off, read_bytes)
+                        print("Erase complete.")
+                esp.hard_reset()
+            finally:
+                esp._port.close()
+            return
+        except ImportError:
+            if getattr(sys, "frozen", False):
+                sys.exit("Bundled esptool module missing.")
+
+    # Fallback when esptool is only available as an external script
+    if do_read:
+        run_esptool(args, ["--chip", "esp32s3", "--port", args.port, "--baud", str(args.baud),
+                           "read_flash", hex(off), hex(size), out_bin])
+    if do_erase:
+        run_esptool(args, ["--chip", "esp32s3", "--port", args.port, "--baud", str(args.baud),
+                           "erase_region", hex(off), hex(size)])
+
+
+def read_flash(args, off, size, out_bin):
+    smart_flash_op(args, off, size, do_read=True, do_erase=False, out_bin=out_bin)
 
 
 def erase_flash(args, off, size):
-    cmd = find_esptool(args.esptool) + ["--chip", "esp32s3", "--port", args.port, "--baud", str(args.baud),
-                                        "erase_region", hex(off), hex(size)]
-    print(" ".join(cmd))
-    subprocess.check_call(cmd)
+    smart_flash_op(args, off, size, do_read=False, do_erase=True, out_bin=None)
 
 
 # --------------------------------------------------------------- self test
@@ -299,7 +418,7 @@ def selftest():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--port", help="serial port of the TCU, e.g. COM5")
+    ap.add_argument("--port", default=None, help="serial port of the TCU (auto-detects ESP32-S3, fallback COM19)")
     ap.add_argument("--baud", type=int, default=921600)
     ap.add_argument("--esptool", help="path to esptool.py / esptool executable")
     ap.add_argument("--partitions", default=os.path.join(os.path.dirname(__file__), "..", "partitions.csv"))
@@ -307,7 +426,9 @@ def main():
     ap.add_argument("--out", default="datalog.csv", help="interpreted CSV (named, scaled signals)")
     ap.add_argument("--raw-out", default="datalog_raw.csv", help="raw CSV (all addresses, unsigned words)")
     ap.add_argument("--from-bin", help="skip reading flash, convert this dump")
-    ap.add_argument("--erase", action="store_true", help="erase the datalog partition after a successful extract")
+    ap.add_argument("--erase", action="store_true", help="erase written log sectors after a successful extract")
+    ap.add_argument("--erase-only", action="store_true", help="erase written log sectors WITHOUT reading flash")
+    ap.add_argument("--full", action="store_true", help="force reading/erasing the entire 14.94 MiB partition")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
@@ -315,13 +436,22 @@ def main():
         return selftest()
 
     off, size = default_partition(args.partitions)
+
+    if args.erase_only:
+        if not args.port:
+            args.port = auto_detect_port()
+        smart_flash_op(args, off, size, do_read=False, do_erase=True, out_bin=None)
+        return
+
+    should_erase = (ERASE_AFTER_EXTRACT or args.erase) and not args.from_bin
+
     if args.from_bin:
         bin_path = args.from_bin
     else:
         if not args.port:
-            ap.error("--port is required unless --from-bin is used")
+            args.port = auto_detect_port()
         bin_path = args.bin
-        read_flash(args, off, size, bin_path)
+        smart_flash_op(args, off, size, do_read=True, do_erase=should_erase, out_bin=bin_path)
 
     blob = open(bin_path, "rb").read()
     boots, anchors, samples, events, stats = parse(blob)
@@ -336,9 +466,20 @@ def main():
     else:
         print("no samples found")
 
-    if args.erase and not args.from_bin:
-        erase_flash(args, off, size)
+    if not should_erase and not args.from_bin:
+        print("ERASE disabled (ERASE_AFTER_EXTRACT=False): stored data kept on TCU flash.")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException as exc:
+        if isinstance(exc, SystemExit) and exc.code in (0, None):
+            pass
+        else:
+            print(f"\nERROR: {exc}")
+            if getattr(sys, "frozen", False) and len(sys.argv) == 1:
+                input("\nPress Enter to exit...")
+            raise
+    if getattr(sys, "frozen", False) and len(sys.argv) == 1:
+        input("\nDone! Press Enter to exit...")
