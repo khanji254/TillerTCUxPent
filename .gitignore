@@ -1,0 +1,14 @@
+# Build outputs & PlatformIO
+.pio/
+**/.pio/
+build/
+dist/
+*.spec
+compile_commands.json
+sdkconfig
+sdkconfig.esp32-s3-devkitc-1
+*.old
+
+# Python
+__pycache__/
+*.py[cod]
