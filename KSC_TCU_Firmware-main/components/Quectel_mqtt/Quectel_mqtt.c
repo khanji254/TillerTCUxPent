@@ -50,7 +50,7 @@
  
 extern char deviceSerial[];
 char HUB_NAME[32]  = {0};
-char APN[32]       = "safaricom";
+char APN[32]       = "iot.safaricom.com";
  
 /* Runtime MQTT credential buffers — loaded from NVS or set during provision */
 char mqtt_username[TCU_CRED_MAX_LEN] = {0};

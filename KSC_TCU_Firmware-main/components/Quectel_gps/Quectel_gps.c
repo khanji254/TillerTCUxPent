@@ -412,29 +412,38 @@ esp_err_t gps_init(const gps_config_t *config)
     }
 
     /* Enable GPS engine */
+    static bool s_gps_init_busy = false;
+    if (gps_state.initialized || s_gps_init_busy) {
+        return ESP_OK;
+    }
+    s_gps_init_busy = true;
+
     esp_err_t ret = gps_enable();
     if (ret != ESP_OK) {
+        s_gps_init_busy = false;
         return ret;
     }
 
-    /* Install UART0 driver for NMEA streaming */
-    uart_config_t uart_cfg = {
-        .baud_rate  = BOARD_GPS_BAUD_RATE,
-        .data_bits  = UART_DATA_8_BITS,
-        .parity     = UART_PARITY_DISABLE,
-        .stop_bits  = UART_STOP_BITS_1,
-        .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
-        .source_clk = UART_SCLK_DEFAULT,
-    };
-    ESP_ERROR_CHECK(uart_driver_install(BOARD_GPS_UART_NUM,
-                                        BOARD_GPS_BUF_SIZE * 2,
-                                        0, 0, NULL, 0));
-    ESP_ERROR_CHECK(uart_param_config(BOARD_GPS_UART_NUM, &uart_cfg));
-    ESP_ERROR_CHECK(uart_set_pin(BOARD_GPS_UART_NUM,
-                                  BOARD_GPS_TX_PIN,
-                                  BOARD_GPS_RX_PIN,
-                                  UART_PIN_NO_CHANGE,
-                                  UART_PIN_NO_CHANGE));
+    /* Install UART0 driver for NMEA streaming (idempotent guard) */
+    if (!uart_is_driver_installed(BOARD_GPS_UART_NUM)) {
+        uart_config_t uart_cfg = {
+            .baud_rate  = BOARD_GPS_BAUD_RATE,
+            .data_bits  = UART_DATA_8_BITS,
+            .parity     = UART_PARITY_DISABLE,
+            .stop_bits  = UART_STOP_BITS_1,
+            .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
+            .source_clk = UART_SCLK_DEFAULT,
+        };
+        ESP_ERROR_CHECK(uart_driver_install(BOARD_GPS_UART_NUM,
+                                            BOARD_GPS_BUF_SIZE * 2,
+                                            0, 0, NULL, 0));
+        ESP_ERROR_CHECK(uart_param_config(BOARD_GPS_UART_NUM, &uart_cfg));
+        ESP_ERROR_CHECK(uart_set_pin(BOARD_GPS_UART_NUM,
+                                      BOARD_GPS_TX_PIN,
+                                      BOARD_GPS_RX_PIN,
+                                      UART_PIN_NO_CHANGE,
+                                      UART_PIN_NO_CHANGE));
+    }
 
     /* Start background NMEA parsing task */
     BaseType_t created = xTaskCreatePinnedToCore(

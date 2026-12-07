@@ -480,6 +480,26 @@ static void test_modem(factory_test_result_t *r)
                     if (ok) {
                         if (strstr(raw_buf, "+CPIN: READY")) {
                             stage_ok = true;
+                        } else if (strstr(raw_buf, "SIM PIN")) {
+                            /* Unlock SIM PIN ONCE per boot (never loop to avoid PUK lock) */
+                            static bool s_pin_attempted = false;
+                            if (!s_pin_attempted) {
+                                s_pin_attempted = true;
+                                printf("  [MODEM] SIM PIN required — unlocking once...\r\n");
+                                if (send_at_command("AT+CPIN=\"3173\"", "OK", 1, 5000, raw_buf, sizeof(raw_buf))) {
+                                    vTaskDelay(pdMS_TO_TICKS(3000));
+                                    if (send_at_command("AT+CPIN?", "READY", 2, 5000, raw_buf, sizeof(raw_buf))) {
+                                        printf("  [MODEM] SIM unlocked -> READY!\r\n");
+                                        stage_ok = true;
+                                    }
+                                }
+                            }
+                            if (!stage_ok) {
+                                snprintf(r->detail, sizeof(r->detail),
+                                         "AT+CPIN: SIM PIN unlock failed (not retrying to avoid PUK)");
+                                all_stages_ok = false;
+                                goto stage_loop_break;
+                            }
                         } else if (strstr(raw_buf, "+CME ERROR") ||
                                    strstr(raw_buf, "ERROR")) {
                             /* CME error = SIM not present or not responding */

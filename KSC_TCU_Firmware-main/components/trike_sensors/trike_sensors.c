@@ -2,8 +2,8 @@
  * @file trike_sensors.c
  * @brief Trike Analogue Sensor Readings — Voltage, Current, Temperature
  *
- * @author  Mary Mbugua
- * @date    2026-04-02
+ * @author  Collins N. Osebe
+ * @date    2026-11-09
  */
 
 #include "trike_sensors.h"
@@ -19,6 +19,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #define TAG "TRIKE_SENSORS"
 
@@ -39,62 +42,99 @@ static bool  s_board_offset_measured  = false;
  * MODULE STATE
  * ========================================================================= */
 
-static adc_oneshot_unit_handle_t s_adc1_handle = NULL;
-static adc_cali_handle_t         s_cali_handle  = NULL;
-static bool                      s_cali_valid   = false;
+static adc_oneshot_unit_handle_t s_adc1_handle  = NULL;
+static adc_oneshot_unit_handle_t s_adc2_handle  = NULL;
+static adc_cali_handle_t         s_cali1_handle = NULL;
+static adc_cali_handle_t         s_cali2_handle = NULL;
+static bool                      s_cali1_valid  = false;
+static bool                      s_cali2_valid  = false;
 static bool                      s_initialized  = false;
 static float                     s_shunt_ohms   = BOARD_SHUNT_RESISTANCE_OHMS;
 static float                     s_temp_offset_c = 0.0f;
+static SemaphoreHandle_t         s_adc_mutex    = NULL;
 
 /* =========================================================================
  * INTERNAL HELPERS
  * ========================================================================= */
 
 /**
- * @brief Take BOARD_ADC_OVERSAMPLE_COUNT raw samples from an ADC1 channel
+ * @brief Take BOARD_ADC_OVERSAMPLE_COUNT raw samples from specified ADC unit & channel
  *        and return the arithmetic mean as a calibrated millivolt value.
  *
  * Uses esp_adc_cal_raw_to_voltage() for per-chip eFuse calibration.
- * Samples are taken back-to-back; the MCU is not yielded during sampling
- * so the total acquisition window is approximately:
- *   64 samples × ~10 µs/sample = ~640 µs
- *
- * This is safe to call from any task context.
- *
- * @param[in]  channel   ADC1 channel to sample.
- * @param[out] mv_out    Pointer to receive the averaged voltage in mV.
- * @param[out] raw_out    Raw averaged ADC count (0-4095). Pass NULL to ignore.
- * @return ESP_OK on success, ESP_FAIL if any sample returns -1.
+ * Thread-safe: synchronized via s_adc_mutex across all tasks and cores.
  */
-static esp_err_t sample_adc1_mv(adc_channel_t channel, float *mv_out, int   *raw_out)
+static esp_err_t sample_adc_unit_mv(adc_unit_t unit, adc_channel_t channel, float *mv_out, int *raw_out)
 {
-    int sum = 0;
+    if (s_adc_mutex && xSemaphoreTake(s_adc_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        ESP_LOGE(TAG, "ADC mutex timeout on unit %d channel %d", unit, channel);
+        return ESP_ERR_TIMEOUT;
+    }
+
+    adc_oneshot_unit_handle_t handle = (unit == ADC_UNIT_1) ? s_adc1_handle : s_adc2_handle;
+    adc_cali_handle_t cali_handle    = (unit == ADC_UNIT_1) ? s_cali1_handle : s_cali2_handle;
+    bool cali_valid                  = (unit == ADC_UNIT_1) ? s_cali1_valid : s_cali2_valid;
+
+    if (!handle) {
+        if (s_adc_mutex) xSemaphoreGive(s_adc_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    int sum_raw = 0;
+    float sum_mv = 0.0f;
+    int valid_samples = 0;
     for (int i = 0; i < BOARD_ADC_OVERSAMPLE_COUNT; i++) {
         int raw = 0;
-        esp_err_t ret = adc_oneshot_read(s_adc1_handle, channel, &raw);
+        esp_err_t ret = ESP_FAIL;
+
+        /* For ADC2, retry briefly if Wi-Fi arbiter is momentarily busy */
+        for (int retry = 0; retry < 3; retry++) {
+            ret = adc_oneshot_read(handle, channel, &raw);
+            if (ret == ESP_OK) break;
+            esp_rom_delay_us(20);
+        }
+
         if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "ADC read error on channel %d: %s",
-                     channel, esp_err_to_name(ret));
+            ESP_LOGE(TAG, "ADC read error on unit %d channel %d: %s",
+                     unit, channel, esp_err_to_name(ret));
+            if (s_adc_mutex) xSemaphoreGive(s_adc_mutex);
             return ret;
         }
-        sum += raw;
+        sum_raw += raw;
+        if (cali_valid && cali_handle) {
+            int mv = 0;
+            if (adc_cali_raw_to_voltage(cali_handle, raw, &mv) == ESP_OK) {
+                sum_mv += (float)mv;
+            } else {
+                sum_mv += (float)raw * (BOARD_ADC_VMAX_MV / (float)BOARD_ADC_MAX_RAW);
+            }
+        } else {
+            sum_mv += (float)raw * (BOARD_ADC_VMAX_MV / (float)BOARD_ADC_MAX_RAW);
+        }
+        valid_samples++;
     }
-    int avg_raw = sum / BOARD_ADC_OVERSAMPLE_COUNT;
-    
+    int avg_raw = (valid_samples > 0) ? (sum_raw / valid_samples) : 0;
+
     /* Return raw count to caller if requested */
     if (raw_out != NULL) {
         *raw_out = avg_raw;
-    }    
-
-    if (s_cali_valid) {
-        int mv = 0;
-        adc_cali_raw_to_voltage(s_cali_handle, avg_raw, &mv);
-        *mv_out = (float)mv;
-    } else {
-        /* Fallback linear conversion when eFuse calibration unavailable */
-        *mv_out = (float)avg_raw * (BOARD_ADC_VMAX_MV / (float)BOARD_ADC_MAX_RAW);
     }
+
+    /* Sub-mV averaged voltage eliminates ±0.4A integer-mV staircase quantization */
+    *mv_out = (valid_samples > 0) ? (sum_mv / (float)valid_samples) : 0.0f;
+
+    if (s_adc_mutex) xSemaphoreGive(s_adc_mutex);
     return ESP_OK;
+}
+
+static esp_err_t sample_adc1_mv(adc_channel_t channel, float *mv_out, int *raw_out)
+{
+    return sample_adc_unit_mv(ADC_UNIT_1, channel, mv_out, raw_out);
+}
+
+static esp_err_t sample_adc2_mv(adc_channel_t channel, float *mv_out, int *raw_out)
+{
+    return sample_adc_unit_mv(ADC_UNIT_2, channel, mv_out, raw_out);
 }
 
 /**
@@ -176,6 +216,14 @@ static esp_err_t save_calibration_to_nvs(void)
 esp_err_t trike_sensors_init(void)
 {
     if (s_initialized) return ESP_OK;
+
+    if (s_adc_mutex == NULL) {
+        s_adc_mutex = xSemaphoreCreateMutex();
+        if (!s_adc_mutex) {
+            ESP_LOGE(TAG, "Failed to create ADC mutex");
+            return ESP_ERR_NO_MEM;
+        }
+    }
     
     // Calibrate shunt resistance and current offset in amps
 	trike_sensors_calibrate_shunt(BOARD_SHUNT_RESISTANCE_OHMS);
@@ -185,45 +233,73 @@ esp_err_t trike_sensors_init(void)
 	*/
 	trike_sensors_calibrate_current_offset(BOARD_CURRENT_ZERO_OFFSET_A); 
 
-    /* Create ADC1 oneshot unit */
-    adc_oneshot_unit_init_cfg_t unit_cfg = {
+    /* Create ADC1 oneshot unit (GPIO4, GPIO5, GPIO6) */
+    adc_oneshot_unit_init_cfg_t unit1_cfg = {
         .unit_id  = ADC_UNIT_1,
         .ulp_mode = ADC_ULP_MODE_DISABLE,
     };
-    ESP_ERROR_CHECK(adc_oneshot_new_unit(&unit_cfg, &s_adc1_handle));
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&unit1_cfg, &s_adc1_handle));
 
-    /* Configure each channel */
+    /* Create ADC2 oneshot unit (GPIO14 - Voltage Measurement) */
+    adc_oneshot_unit_init_cfg_t unit2_cfg = {
+        .unit_id  = ADC_UNIT_2,
+        .ulp_mode = ADC_ULP_MODE_DISABLE,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&unit2_cfg, &s_adc2_handle));
+
+    /* Configure channels */
     adc_oneshot_chan_cfg_t chan_cfg = {
         .atten    = BOARD_ADC_ATTEN,
         .bitwidth = ADC_BITWIDTH_DEFAULT,   /* 12-bit on ESP32-S3 */
     };
+    /* ADC1 channels */
     ESP_ERROR_CHECK(adc_oneshot_config_channel(s_adc1_handle,
-                    BOARD_ADC_VOLTAGE_CH, &chan_cfg));
+                    BOARD_ADC_CURRENT_REF_CH, &chan_cfg)); /* GPIO4 (CURRENT_1.65V) */
     ESP_ERROR_CHECK(adc_oneshot_config_channel(s_adc1_handle,
-                    BOARD_ADC_CURRENT_CH, &chan_cfg));
+                    BOARD_ADC_CURRENT_CH,     &chan_cfg)); /* GPIO5 (CURRENT_MEASUREMENT) */
     ESP_ERROR_CHECK(adc_oneshot_config_channel(s_adc1_handle,
-                    BOARD_ADC_TEMP_CH,    &chan_cfg));
+                    BOARD_ADC_TEMP_CH,        &chan_cfg)); /* GPIO6 (NTC) */
 
-    /* Calibration — try curve fitting first, fall back to line fitting */
-    adc_cali_curve_fitting_config_t cali_cfg = {
+    /* ADC2 channels */
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(s_adc2_handle,
+                    BOARD_ADC_VOLTAGE_CH,     &chan_cfg)); /* GPIO14 (VOLTAGE_MEASUREMENT) */
+
+    /* Calibration Unit 1 (ADC1) — try curve fitting */
+    adc_cali_curve_fitting_config_t cali1_cfg = {
         .unit_id  = ADC_UNIT_1,
         .atten    = BOARD_ADC_ATTEN,
         .bitwidth = ADC_BITWIDTH_DEFAULT,
     };
-    esp_err_t cali_ret = adc_cali_create_scheme_curve_fitting(
-                             &cali_cfg, &s_cali_handle);
-    if (cali_ret == ESP_OK) {
-        s_cali_valid = true;
-        ESP_LOGI(TAG, "ADC calibration: curve fitting");
+    esp_err_t cali1_ret = adc_cali_create_scheme_curve_fitting(
+                             &cali1_cfg, &s_cali1_handle);
+    if (cali1_ret == ESP_OK) {
+        s_cali1_valid = true;
+        ESP_LOGI(TAG, "ADC1 calibration: curve fitting");
     } else {
-        s_cali_valid = false;
-        ESP_LOGW(TAG, "ADC curve fitting calibration unavailable — using linear approx");
+        s_cali1_valid = false;
+        ESP_LOGW(TAG, "ADC1 curve fitting calibration unavailable — using linear approx");
     }
+
+    /* Calibration Unit 2 (ADC2) — try curve fitting */
+    adc_cali_curve_fitting_config_t cali2_cfg = {
+        .unit_id  = ADC_UNIT_2,
+        .atten    = BOARD_ADC_ATTEN,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    esp_err_t cali2_ret = adc_cali_create_scheme_curve_fitting(
+                             &cali2_cfg, &s_cali2_handle);
+    if (cali2_ret == ESP_OK) {
+        s_cali2_valid = true;
+        ESP_LOGI(TAG, "ADC2 calibration: curve fitting");
+    } else {
+        s_cali2_valid = false;
+        ESP_LOGW(TAG, "ADC2 curve fitting calibration unavailable — using linear approx");
+    }
+
     load_calibration_from_nvs();
     
-      
     s_initialized = true;
-    ESP_LOGI(TAG, "Trike sensors initialised");
+    ESP_LOGI(TAG, "Trike sensors initialised (Gen 2.1: Voltage on GPIO14/ADC2, Current on GPIO5/ADC1, Ref on GPIO4/ADC1)");
     return ESP_OK;
 }
 
@@ -235,9 +311,10 @@ esp_err_t trike_sensors_read_voltage(trike_sensor_data_t *data,
     }
 
     float adc_mv = 0.0f;
-    esp_err_t ret = sample_adc1_mv(BOARD_ADC_VOLTAGE_CH,
-                                    &adc_mv,
-                                    &data->raw_voltage);
+    /* In TCU Gen 2.1, voltage divider connects to GPIO14 on ADC_UNIT_2 */
+    esp_err_t ret = sample_adc2_mv(BOARD_ADC_VOLTAGE_CH,
+                                   &adc_mv,
+                                   &data->raw_voltage);
     if (ret != ESP_OK) {
         return ret;
     }
@@ -245,17 +322,19 @@ esp_err_t trike_sensors_read_voltage(trike_sensor_data_t *data,
     data->adc_mv_voltage = adc_mv;
 
     /*
-     * Reverse the resistive voltage divider:
-     *   Vin = Vadc_V x (R_upper + R_lower) / R_lower
-     *       = Vadc_V x BOARD_VOLT_SCALE_FACTOR
+     * Reverse the resistive voltage divider + apply TCU-v2 bench offset (-0.50 V):
+     *   Vin = Vadc_V x (R_upper + R_lower) / R_lower - 0.50 V
      */
-     if(adc_mv < 1350.00f){		
-		 // BOARD_VOLT_SCALE_FACTOR set to 40.4215f for low mv values between 40-55V Actual voltage
-		*voltage_v = (adc_mv / 1000.0f) * BOARD_VOLT_SCALE_FACTOR_LOW_MV ; 
-	 }
-     else{*voltage_v = (adc_mv / 1000.0f) * BOARD_VOLT_SCALE_FACTOR;}
+    if (adc_mv < 1350.00f) {
+        *voltage_v = ((adc_mv / 1000.0f) * BOARD_VOLT_SCALE_FACTOR_LOW_MV) - 0.50f;
+    } else {
+        *voltage_v = ((adc_mv / 1000.0f) * BOARD_VOLT_SCALE_FACTOR) - 0.50f;
+    }
+    if (*voltage_v < 0.0f) {
+        *voltage_v = 0.0f;
+    }
 
-    ESP_LOGI(TAG, "Voltage: raw=%d counts  adc=%.1f mV  Vin=%.2f V",
+    ESP_LOGI(TAG, "Voltage: raw=%d counts  adc=%.2f mV  Vin=%.2f V",
              data->raw_voltage, adc_mv, *voltage_v);
     return ESP_OK;
 }
@@ -278,33 +357,42 @@ esp_err_t trike_sensors_read_current(trike_sensor_data_t *data,
     data->adc_mv_current = adc_mv;
 
     /*
-     * Step 1 — Remove REF midpoint to get shunt-only signal:
-     *   delta_mv = adc_mv - Vref
-     *   At zero current: delta_mv = 0
-     *   Positive current (discharge): delta_mv > 0
-     *   Negative current (charge):    delta_mv < 0
+     * Step 1 — Determine INA241 midpoint reference voltage:
+     *   TCU Gen 2.1 brings CURRENT_1.65V (the hardware mid-rail bias) into GPIO4 (ADC1_CH3).
+     *   We sample this live reference voltage dynamically to eliminate temperature and
+     *   rail drift. If reading fails, fall back to nominal reference.
      */
-    float delta_mv = adc_mv - BOARD_CURRENT_VREF_MV;
+    float vref_mv = BOARD_CURRENT_VREF_MV;
+    float live_vref_mv = 0.0f;
+    if (sample_adc1_mv(BOARD_ADC_CURRENT_REF_CH, &live_vref_mv, NULL) == ESP_OK &&
+        live_vref_mv > 1000.0f && live_vref_mv < 2200.0f) {
+        vref_mv = live_vref_mv;
+    }
 
     /*
-     * Step 2 — Convert delta to current:
-     *   I = delta_mv / (Gain x R_shunt x 1000)
-     *
-     *   During office test:  Gain=20, R_shunt=1.0 Ω  → divisor = 20000
-     *   In production:       Gain=20, R_shunt=0.00025 → divisor = 5
+     * Step 2 — Remove REF midpoint to get shunt-only signal:
+     *   The hardware differential input to the INA241 is oriented such that
+     *   discharge current causes ADC voltage to drop below Vref, while
+     *   regenerative/charging current causes ADC voltage to rise above Vref.
+     *   delta_mv = Vref - adc_mv
      */
-    float raw_current_a = delta_mv /
-                          (BOARD_INA240_GAIN *
+    float delta_mv = vref_mv - adc_mv;
+
+    /*
+     * Step 2 — Convert delta to current + apply TCU-v2 bench gain trim (0.98x):
+     *   I = (delta_mv / (Gain x R_shunt x 1000)) * 0.98
+     */
+    float raw_current_a = (delta_mv /
+                          (BOARD_INA241_GAIN *
                            s_shunt_ohms *
-                           1000.0f);
+                           1000.0f)) * 0.98f;
 
     /*
      * Step 3 — Apply zero-offset correction (NVS-stored):
      *   Determined by shorting J3 and calling
      *   trike_sensors_calibrate_current_offset(-observed_reading)
      */
-   // *current_a = raw_current_a + s_current_offset_a;
-    *current_a = (raw_current_a * 0.97) + s_current_offset_a;
+    *current_a = raw_current_a + s_current_offset_a;
     data->current_offset_applied_a = s_current_offset_a;
 
     ESP_LOGI(TAG,
@@ -342,32 +430,21 @@ esp_err_t trike_sensors_read_temperature(trike_sensor_data_t *data,
      *
      * Guard against divide-by-zero at ADC rail limits.
      */
-    if (adc_mv <= 0.0f || adc_mv >= BOARD_NTC_VDDA_MV) {
-        ESP_LOGW(TAG, "NTC ADC out of range: raw=%d counts  adc=%.1f mV",
+    /* Guard against open-circuit (unplugged NTC probe pulls ADC to 4095) or short-circuit */
+    if (data->raw_temp >= 4090 || adc_mv <= 0.0f || adc_mv >= BOARD_NTC_VDDA_MV) {
+        ESP_LOGW(TAG, "NTC thermistor open/unconnected: raw=%d counts  adc=%.1f mV",
                  data->raw_temp, adc_mv);
-        *temp_c = -99.0f;
+        *temp_c = 0.0f;
         return ESP_OK;
     }
 
     float r_ntc = BOARD_NTC_R_PULLUP_OHMS * adc_mv /
                   (BOARD_NTC_VDDA_MV - adc_mv);
 
-/*    
-     * Steinhart-Hart Beta equation:
-     *   1/T = 1/T0 + (1/B) x ln(R_ntc / R0)
-     
-    float inv_t = (1.0f / BOARD_NTC_T0_KELVIN) +
-                  (1.0f / BOARD_NTC_BETA) *
-                  logf(r_ntc / BOARD_NTC_R0_OHMS);
-    *temp_c = (1.0f / inv_t - 273.15f) + s_temp_offset_c;*/
-    
-	/* The full three-coefficient Steinhart-Hart equation fits the NTC curve accurately across the full range:
-	1/T = A + B×ln(R) + C×(ln(R))³  */ 
-	float ln_r   = logf(r_ntc);
-	float inv_T  = BOARD_NTC_SH_A
-	             + BOARD_NTC_SH_B * ln_r
-	             + BOARD_NTC_SH_C * (ln_r * ln_r * ln_r);
-	*temp_c = (1.0f / inv_T - 273.15f) + s_temp_offset_c;    
+    /* TCU-v2 Beta equation (B = 3380 K, R0 = 10 kOhm @ 25 C) */
+    float t_d = BOARD_NTC_BETA + (BOARD_NTC_T0_KELVIN * logf(r_ntc / BOARD_NTC_R0_OHMS));
+    float t_n = BOARD_NTC_BETA * BOARD_NTC_T0_KELVIN;
+    *temp_c = (t_n / t_d - 273.15f) + s_temp_offset_c;
 
     ESP_LOGI(TAG, "Temp: raw=%d counts  adc=%.1f mV"
              "  R_ntc=%.0f ohms  T=%.2f degC",
@@ -463,7 +540,7 @@ void trike_sensors_update_board_offset(float bms_total_current_a)
 
     /* Compute raw current exactly as trike_sensors_read_current() does,
      * but WITHOUT subtracting s_current_offset_a */
-    float delta_mv      = adc_mv - BOARD_CURRENT_VREF_MV;
+    float delta_mv      = BOARD_CURRENT_VREF_MV - adc_mv;
     float raw_current_a = delta_mv / (BOARD_INA240_GAIN *
                                        s_shunt_ohms * 1000.0f);
 

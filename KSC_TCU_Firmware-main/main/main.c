@@ -31,12 +31,14 @@
 #include "version.h"
 #include "rgb_led.h"
 #include "trike_sensors.h"
-#include "lis3dhtr.h"
+#include "lsm6dsox.h"
 #include "power_trike_ctrl.h"
 #include "Quectel_mqtt.h"
 #include "Quectel_gps.h"
 #include "bms_monitor_types.h"
 #include "bms_monitor_task.h"
+#include "windcon_ctrl.h"
+#include "tcu_http.h"
 #include "factory_test.h"
 #include "tcu_nvs_creds.h"
 
@@ -365,6 +367,34 @@ char *create_metadata_payload(float shunt_snapshot_a, float *shunt_max_out)
 		add_float(root, "16", sensors.temperature_c, 1);
     }
     
+
+    /* WINDCON EV Controller telemetry (synced with rs485-unit-test) */
+    windcon_telemetry_t wc;
+    if (windcon_ctrl_get_latest(&wc)) {
+        cJSON_AddNumberToObject(root, "wc_rpm",     wc.motor_rpm);
+        add_float(root,               "wc_kmh",     wc.road_speed_kmh, 2);
+        add_float(root,               "wc_vbus",    wc.bus_voltage_v, 1);
+        add_float(root,               "wc_ibus",    wc.bus_current_a, 1);
+        add_float(root,               "wc_imot",    wc.motor_current_a, 1);
+        add_float(root,               "wc_pwr",     wc.dc_power_w, 1);
+        cJSON_AddNumberToObject(root, "wc_soc",     wc.battery_soc_pct);
+        cJSON_AddNumberToObject(root, "wc_thr_mv",  wc.throttle_mv);
+        add_float(root,               "wc_thr_pct", wc.throttle_pct, 1);
+        cJSON_AddNumberToObject(root, "wc_brk_mv",  wc.brake_mv);
+        cJSON_AddNumberToObject(root, "wc_tctrl",   wc.controller_temp_c);
+        cJSON_AddNumberToObject(root, "wc_tmot",    wc.motor_temp_c);
+        add_float(root,               "wc_odo",     wc.odometer_km, 1);
+        cJSON_AddNumberToObject(root, "wc_stat",    wc.work_status);
+        cJSON_AddNumberToObject(root, "wc_flt",     wc.fault_code);
+        cJSON_AddNumberToObject(root, "wc_io",      wc.io_input_status);
+        cJSON_AddBoolToObject(root,   "wc_lock",    wc.is_locked);
+        cJSON_AddStringToObject(root, "wc_gear",    windcon_drive_state_str(wc.drive_state));
+        cJSON_AddBoolToObject(root,   "wc_park",    wc.is_park_btn);
+        cJSON_AddBoolToObject(root,   "wc_neut",    wc.is_neutral);
+        cJSON_AddBoolToObject(root,   "wc_fwd",     wc.is_forward_sw);
+        cJSON_AddBoolToObject(root,   "wc_rev",     wc.is_reverse_sw);
+        cJSON_AddBoolToObject(root,   "wc_brk_sw",  wc.is_brake_sw);
+    }
 
 	/* Fields 17–22: FIFO-windowed accelerometer statistics.
 	 * Retrieves 60-second RMS-of-RMS per axis, vector magnitude, and peaks.
@@ -914,6 +944,17 @@ static void diag_log_task(void *pvParameters)
 
 void app_main(void)
 {
+    /* Drive key switch / contactor relay ON immediately at boot (before 35s modem self-test) */
+    gpio_config_t boot_pwr_cfg = {
+        .pin_bit_mask = (1ULL << BOARD_TRIKE_PWR_PIN),
+        .mode         = GPIO_MODE_OUTPUT,
+        .pull_up_en   = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&boot_pwr_cfg);
+    gpio_set_level(BOARD_TRIKE_PWR_PIN, 1);
+
     ESP_LOGI(TAG, "========================================");
     ESP_LOGI(TAG, "  KSC TCU V1.1  —  ESP32-S3");
     ESP_LOGI(TAG, "  FW: %s   HW: %s", FW_VERSION_STR, HW_VERSION_STR);
@@ -958,30 +999,24 @@ void app_main(void)
     //snprintf(HUB_NAME, sizeof(HUB_NAME), "%s", TCU_DEVICE_7);
     snprintf(HUB_NAME, sizeof(HUB_NAME), "TCU_%s", deviceSerial);
 
-    /* LIS3DHTR accelerometer */
+    /* LSM6DSOX 6-axis IMU (TCU Gen 2.1) */
+    bool imu_ok = false;
     ret = lis3dhtr_init();
     if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Accelerometer init failed — motion detection degraded");
-        esp_restart();
+        ESP_LOGW(TAG, "LSM6DSOX IMU init failed — motion detection degraded (continuing without reboot)");
+    } else {
+        imu_ok = true;
+        ret = lis3dhtr_fifo_enable();
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "FIFO enable failed — single-sample fallback active");
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+        lis3dhtr_configure_mode(LIS3DHTR_MODE_TEST);
+        ret = lis3dhtr_calibrate_gravity(1000);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Gravity calibration failed — offsets will be zero");
+        }
     }
-    
-	/* Enable FIFO stream mode for windowed accumulation.
-	 * Click/motion interrupts are unaffected (operate on raw ODR pipeline). */
-	ret = lis3dhtr_fifo_enable();
-	if (ret != ESP_OK) {
-	    ESP_LOGW(TAG, "FIFO enable failed — single-sample fallback active");
-	}    
-    
-    vTaskDelay(pdMS_TO_TICKS(200));
-    // Explicitly switch to TEST mode so HPF is off and gravity is visible
-    lis3dhtr_configure_mode(LIS3DHTR_MODE_TEST);
-    
-    /* Gravity calibration — must run before accel_drain_task starts.
-     * Sensor must be stationary. 200 samples at 5ms = ~1 second. */
-    ret = lis3dhtr_calibrate_gravity(1000);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Gravity calibration failed — offsets will be zero");
-    }    
 
     /* ADC sensors */
     ESP_ERROR_CHECK(trike_sensors_init());
@@ -991,7 +1026,8 @@ void app_main(void)
     power_mgmt_get_reset_reason(reset_reason, sizeof(reset_reason));
     ESP_LOGI(TAG, "Reset reason: %s", reset_reason);
 
-    /* RS-485 UART disabled - shunt only mode */
+    /* Start WINDCON RS-485 Modbus ASCII (7E1) 2 Hz poller (CH3 default + CH1/CH2 fallback) */
+    windcon_ctrl_start();
     uart_modem_mutex_init();
 
     /* Battery monitoring task (shunt-only mode) */
@@ -1015,17 +1051,19 @@ void app_main(void)
         esp_restart();
     } 
     
-	/* Application tasks */
-    xTaskCreatePinnedToCore(mqtt_publish_task,  "mqtt_publish",
-                             6144, NULL, 5, NULL, 1);
+    /* Start direct HTTP/HTTPS 5-second telemetry & self-provisioning task
+     * (runs AFTER factory_test_run so tcu_http has exclusive modem UART control;
+     *  legacy ThingsBoard mqtt_publish_task is disabled) */
+    tcu_http_start();
+
     xTaskCreatePinnedToCore(stats_monitor_task, "stats_monitor",
                              3072, NULL, 3, NULL, 1);
 
-    /* Accelerometer drain task — MUST run at higher priority than diag_log
-     * and must meet the 160ms deadline. Pinned to Core 0 (same as BMS task)
-     * to keep I2C operations off Core 1 (MQTT/modem UART). */
-    xTaskCreatePinnedToCore(accel_drain_task, "accel_drain",
-                             3072, NULL, 6, NULL, 0);
+    /* Accelerometer drain task — only start if LSM6DSOX initialized cleanly */
+    if (imu_ok) {
+        xTaskCreatePinnedToCore(accel_drain_task, "accel_drain",
+                                 3072, NULL, 6, NULL, 0);
+    }
 
     /* Diagnostic logging — 1Hz, no timing pressure, all metrics */
     xTaskCreatePinnedToCore(diag_log_task, "diag_log",

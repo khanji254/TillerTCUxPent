@@ -65,11 +65,18 @@ extern "C" {
 #define TAG_GSM              "MODEM"
  
 /* =========================================================================
- * THINGSBOARD CONNECTION
+ * KILIKAWI SMART DASHBOARD — DIRECT MQTT BROKER (No ThingsBoard)
+ * =========================================================================
+ * Set MQTT_BROKER to your Kilikawi Dashboard server's public IP or domain
+ * (running the embedded Aedes broker on MQTT_PORT = 1883).
  * ========================================================================= */
- 
-#define MQTT_BROKER          "thingsboard.iot.songa.mobi"
+
+#ifndef MQTT_BROKER
+#define MQTT_BROKER          "192.168.1.148"
+#endif
+#ifndef MQTT_PORT
 #define MQTT_PORT             1883
+#endif
  
 /* =========================================================================
  * PROVISIONING PROFILE CREDENTIALS

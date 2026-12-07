@@ -12,3 +12,11 @@ sdkconfig.esp32-s3-devkitc-1
 # Python
 __pycache__/
 *.py[cod]
+
+# Nested dashboard repository (tracked in its own git repo)
+kilikawi-smart-dashboard/
+
+# Environment & secrets
+.env
+.env.local
+.env.*

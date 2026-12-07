@@ -111,20 +111,9 @@ static void execute_trike_poweroff(void)
     s_power_confirmation = false;
     trike_ctrl_save_nvs(false);
 
-    s_resp_cmd_pending = true;
-    s_resp_cmd_value   = false;
-
-    if (!mqtt_pubclient_status(false)) {
-        ESP_LOGE(TAG, "Failed to publish trike power-off state..retrying");
-        mqtt_pubclient_status(false);
-    }
-
     s_resp_cmd_pending = false;
-
-    if(rgb_led_set_alert(ALERT_TRIKE_OFF, true)) ESP_LOGI(TAG, "Switched RGB LED status");
-    else ESP_LOGE(TAG, "Failed to switch RGB LED status!"); 
-    
     power_mgmt_trike_poweroff();
+    rgb_led_set_alert(ALERT_TRIKE_OFF, true);
 }
 
 static void trike_wait_for_stop_task(void *pvParameters)
@@ -205,7 +194,7 @@ static bool load_nvs_power_confirmation(bool *out_value)
     nvs_handle_t h;
     esp_err_t ret = nvs_open(TRIKE_NVS_NAMESPACE, NVS_READONLY, &h);
     if (ret != ESP_OK) {
-        *out_value = false;
+        *out_value = true;
         return false;
     }
 
@@ -220,7 +209,7 @@ static bool load_nvs_power_confirmation(bool *out_value)
         return true;
     }
 
-    *out_value = false;
+    *out_value = true;
     return false;
 }
 
@@ -295,14 +284,10 @@ esp_err_t power_trike_init(void)
 
     ESP_ERROR_CHECK(gpio_config(&io_conf));
 
-    /* Load trike state from NVS and restore GPIO level */
-    bool stored = false;
-    load_nvs_power_confirmation(&stored);
-    s_power_confirmation = stored;
-    power_mgmt_trike_set_gpio(stored);
-    
-    /*Set LED status to trike off if gpio state is 0*/
-    if(!stored) rgb_led_set_alert(ALERT_TRIKE_OFF,false);
+    /* Always start ON at boot so tiller key switch is immediately active.
+     * Remote OFF/ON commands are executed via trike_ctrl_handle_command(). */
+    s_power_confirmation = true;
+    power_mgmt_trike_set_gpio(true);
 
     s_resp_cmd_pending  = false;
     s_resp_cmd_value    = false;
@@ -437,15 +422,8 @@ void trike_ctrl_handle_command(uint8_t trike_ctrl_value)
         s_power_confirmation = true;
         trike_ctrl_save_nvs(true);
         power_mgmt_trike_poweron();
-        //if(rgb_led_set_alert(ALERT_NORMAL)) ESP_LOGI(TAG, "Switched RGB LED status");
-        if(rgb_led_set_alert(ALERT_NORMAL, true)) ESP_LOGI(TAG, "Switched RGB LED status");
-    	else ESP_LOGE(TAG, "Failed to switch RGB LED status!"); 
-        ESP_LOGI(TAG, "Trike power ON");
-
-        if (!mqtt_pubclient_status(false)) {
-            ESP_LOGE(TAG, "Trike ON ACK publish failed, retrying ...");
-            mqtt_pubclient_status(false);
-        }
+        rgb_led_set_alert(ALERT_NORMAL, true);
+        ESP_LOGI(TAG, "Trike power ON (GPIO21 HIGH)");
         return;
     }
 
@@ -462,15 +440,7 @@ void trike_ctrl_handle_command(uint8_t trike_ctrl_value)
             trike_ctrl_save_nvs(true);
             s_resp_cmd_pending = true;
             s_resp_cmd_value   = true;
-
-            if (!mqtt_pubclient_status(false)) {
-                ESP_LOGE(TAG, "Failed to publish queued poweroff alert; retrying..");
-                mqtt_pubclient_status(false);
-            }
-            s_resp_cmd_pending = false;
-
-            if(rgb_led_set_alert(ALERT_TRIKE_STOPPING, false)) ESP_LOGI(TAG, "Switched RGB LED status");
-    		else ESP_LOGE(TAG, "Failed to switch RGB LED status!"); 
+            rgb_led_set_alert(ALERT_TRIKE_STOPPING, false);
 
             if (!s_wait_task_running) {
                 xTaskCreatePinnedToCore(
