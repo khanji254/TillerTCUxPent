@@ -1,0 +1,22 @@
+Timestamp,Device Name,MAC Address,Port,Status
+2026-11-12 12:28:25,KTCU_0000,UNKNOWN,auto,"FAILED: Command '['/usr/bin/python3', '-m', 'esptool', '--baud', '460800', 'write_flash', '0x0', '/home/goaty/Desktop/Rift/KSC_TCU_Firmware-tiller/.pio/build/esp32-s3-devkitc-1/bootloader.bin', '0x8000', '/home/goaty/Desktop/Rift/KSC_TCU_Firmware-tiller/.pio/build/esp32-s3-devkitc-1/partitions.bin', '0x9000', '/tmp/tmpt5lkbxw8.bin', '0x10000', '/home/goaty/Desktop/Rift/KSC_TCU_Firmware-tiller/.pio/build/esp32-s3-devkitc-1/firmware.bin']' returned non-zero exit status 1."
+2026-11-12 12:31:21,KTCU_0000,44:1b:f6:74:50:18,auto,SUCCESS
+2026-11-12 12:51:16,KTCU_0000,UNKNOWN,/dev/ttyACM0,"FAILED: Command '['/home/goaty/.platformio/penv/bin/python', '/home/goaty/.platformio/packages/tool-esptoolpy/esptool.py', '--port', '/dev/ttyACM0', '--baud', '460800', 'write_flash', '0x9000', '/tmp/tmpjig97k_p.bin']' returned non-zero exit status 2."
+2026-11-12 12:51:29,KTCU_0000,UNKNOWN,/dev/ttyACM0,"FAILED: Command '['/home/goaty/.platformio/penv/bin/python', '/home/goaty/.platformio/packages/tool-esptoolpy/esptool.py', '--port', '/dev/ttyACM0', '--baud', '460800', 'write_flash', '0x9000', '/tmp/tmptnzr0_jx.bin']' returned non-zero exit status 2."
+2026-11-12 12:51:40,KTCU_0000,44:1b:f6:74:50:18,/dev/ttyACM1,SUCCESS
+2026-11-17 16:55:48,KTCU_0000,UNKNOWN,/dev/ttyACM1,"FAILED: Command '['/home/goaty/.platformio/penv/bin/python', '/home/goaty/.platformio/packages/tool-esptoolpy/esptool.py', '--port', '/dev/ttyACM1', '--baud', '460800', 'write_flash', '0x0', '/home/goaty/Desktop/Rift/KSC_TCU_Firmware-tiller/.pio/build/esp32-s3-devkitc-1/bootloader.bin', '0x8000', '/home/goaty/Desktop/Rift/KSC_TCU_Firmware-tiller/.pio/build/esp32-s3-devkitc-1/partitions.bin', '0x9000', '/tmp/tmpgo04thwu.bin', '0x10000', '/home/goaty/Desktop/Rift/KSC_TCU_Firmware-tiller/.pio/build/esp32-s3-devkitc-1/firmware.bin']' returned non-zero exit status 2."
+2026-11-17 16:56:27,KTCU_0000,44:1b:f6:74:50:18,/dev/ttyACM1,SUCCESS
+2026-11-18 12:52:48,KTCU_0000,44:1b:f6:74:50:18,/dev/ttyACM0,SUCCESS
+2026-11-18 13:20:53,KTCU_0000,44:1b:f6:74:50:18,/dev/ttyACM0,SUCCESS
+2026-11-18 13:37:18,KTCU_0000,UNKNOWN,auto,"FAILED: Command '['/home/goaty/.platformio/penv/bin/python', '/home/goaty/.platformio/packages/tool-esptoolpy/esptool.py', '--baud', '460800', 'write_flash', '0x0', '/home/goaty/Desktop/Rift/KSC_TCU_Firmware-tiller/.pio/build/esp32-s3-devkitc-1/bootloader.bin', '0x8000', '/home/goaty/Desktop/Rift/KSC_TCU_Firmware-tiller/.pio/build/esp32-s3-devkitc-1/partitions.bin', '0x9000', '/tmp/tmpnpq4u3s2.bin', '0x10000', '/home/goaty/Desktop/Rift/KSC_TCU_Firmware-tiller/.pio/build/esp32-s3-devkitc-1/firmware.bin']' returned non-zero exit status 2."
+2026-11-18 13:37:44,KTCU_0000,44:1b:f6:74:50:18,auto,SUCCESS
+2026-11-18 13:41:11,KTCU_0000,44:1b:f6:74:50:18,auto,SUCCESS
+2026-11-18 13:42:43,KTCU_0000,44:1b:f6:74:50:18,auto,SUCCESS
+2026-11-18 14:38:17,KTCU_0000,UNKNOWN,/dev/ttyACM1,"FAILED: Command '['/home/goaty/.platformio/penv/bin/python', '/home/goaty/.platformio/packages/tool-esptoolpy/esptool.py', '--port', '/dev/ttyACM1', '--baud', '460800', 'write_flash', '0x9000', '/tmp/tmpual14r3r.bin']' returned non-zero exit status 2."
+2026-11-18 14:38:44,KTCU_0000,44:1b:f6:74:50:18,/dev/ttyACM1,SUCCESS
+2026-11-18 14:40:12,KTCU_0000,44:1b:f6:74:50:18,/dev/ttyACM1,SUCCESS
+2026-11-18 14:54:12,KTCU_0000,UNKNOWN,/dev/ttyACM1,"FAILED: Command '['/home/goaty/.platformio/penv/bin/python', '/home/goaty/.platformio/packages/tool-esptoolpy/esptool.py', '--port', '/dev/ttyACM1', '--baud', '460800', 'write_flash', '0x9000', '/tmp/tmpdac_mq2t.bin']' returned non-zero exit status 2."
+2026-11-18 16:07:01,KTCU_0000,44:1b:f6:74:50:18,/dev/ttyACM1,SUCCESS
+2026-11-30 12:08:02,KTCU_0001,UNKNOWN,auto,"FAILED: Command '['/home/goaty/.platformio/penv/bin/python', '/home/goaty/.platformio/packages/tool-esptoolpy/esptool.py', '--baud', '460800', 'write_flash', '0x9000', '/tmp/tmpz0g3olub.bin']' returned non-zero exit status 2."
+2026-11-30 12:08:02,KTCU_0001,UNKNOWN,auto,"FAILED: Command '['/home/goaty/.platformio/penv/bin/python', '/home/goaty/.platformio/packages/tool-esptoolpy/esptool.py', '--baud', '460800', 'write_flash', '0x9000', '/tmp/tmpvnfpz_n1.bin']' returned non-zero exit status 2."
+2026-11-30 12:08:03,KTCU_0001,UNKNOWN,auto,"FAILED: Command '['/home/goaty/.platformio/penv/bin/python', '/home/goaty/.platformio/packages/tool-esptoolpy/esptool.py', '--baud', '460800', 'write_flash', '0x9000', '/tmp/tmpv_7rgg1y.bin']' returned non-zero exit status 2."
