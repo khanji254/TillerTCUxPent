@@ -30,6 +30,9 @@
 extern char deviceSerial[13];
 
 static char s_token[64] = {0};
+static bool s_pdp_ok = false;
+static char s_last_url[192] = {0};
+static uint8_t s_consec_fail = 0;
 
 static bool http_post_json(const char *path, const char *json_body, int *http_code_out,
                            char *resp_body, size_t resp_sz);
@@ -147,7 +150,7 @@ static bool modem_at(const char *cmd, const char *expect, char *out, size_t out_
     size_t bsz = (out && out_sz > 0) ? out_sz : sizeof(local);
 
     while (esp_timer_get_time() < deadline && n < bsz - 1) {
-        int r = uart_read_bytes(BOARD_MODEM_UART_NUM, (uint8_t *)buf + n, bsz - 1 - n, pdMS_TO_TICKS(30));
+        int r = uart_read_bytes(BOARD_MODEM_UART_NUM, (uint8_t *)buf + n, bsz - 1 - n, pdMS_TO_TICKS(10));
         if (r > 0) {
             n += (size_t)r;
             buf[n] = '\0';
@@ -172,7 +175,7 @@ static bool modem_send_raw(const char *data, size_t len, const char *expect, cha
     size_t bsz = (out && out_sz > 0) ? out_sz : sizeof(local);
 
     while (esp_timer_get_time() < deadline && n < bsz - 1) {
-        int r = uart_read_bytes(BOARD_MODEM_UART_NUM, (uint8_t *)buf + n, bsz - 1 - n, pdMS_TO_TICKS(30));
+        int r = uart_read_bytes(BOARD_MODEM_UART_NUM, (uint8_t *)buf + n, bsz - 1 - n, pdMS_TO_TICKS(10));
         if (r > 0) {
             n += (size_t)r;
             buf[n] = '\0';
@@ -230,9 +233,12 @@ static bool http_post_json(const char *path, const char *json_body, int *http_co
     }
 
     bool result = false;
-    if (!ensure_pdp_active(false)) {
-        ESP_LOGW(TAG, "No active PDP context — skipping HTTP POST");
-        goto done;
+    if (!s_pdp_ok) {
+        if (!ensure_pdp_active(false)) {
+            ESP_LOGW(TAG, "No active PDP context — skipping HTTP POST");
+            goto done;
+        }
+        s_pdp_ok = true;
     }
 
     char url[192];
@@ -240,32 +246,46 @@ static bool http_post_json(const char *path, const char *json_body, int *http_co
 
     char cmd[64];
     char err_rsp[128] = {0};
-    snprintf(cmd, sizeof(cmd), "AT+QHTTPURL=%u,30", (unsigned)strlen(url));
-    if (!modem_at(cmd, "CONNECT", err_rsp, sizeof(err_rsp), 5000)) {
-        ESP_LOGW(TAG, "QHTTPURL failed: %s", err_rsp);
-        goto done;
-    }
-    if (!modem_send_raw(url, strlen(url), "OK", err_rsp, sizeof(err_rsp), 5000)) {
-        ESP_LOGW(TAG, "URL send failed: %s", err_rsp);
-        goto done;
-    }
-    vTaskDelay(pdMS_TO_TICKS(100));
 
-    snprintf(cmd, sizeof(cmd), "AT+QHTTPPOST=%u,30,30", (unsigned)strlen(json_body));
-    if (!modem_at(cmd, "CONNECT", err_rsp, sizeof(err_rsp), 25000)) {
+    /* Cache AT+QHTTPURL on the modem — only re-send when URL changes or after an error */
+    if (strcmp(s_last_url, url) != 0) {
+        snprintf(cmd, sizeof(cmd), "AT+QHTTPURL=%u,30", (unsigned)strlen(url));
+        if (!modem_at(cmd, "CONNECT", err_rsp, sizeof(err_rsp), 5000)) {
+            ESP_LOGW(TAG, "QHTTPURL failed: %s", err_rsp);
+            s_pdp_ok = false;
+            goto done;
+        }
+        if (!modem_send_raw(url, strlen(url), "OK", err_rsp, sizeof(err_rsp), 5000)) {
+            ESP_LOGW(TAG, "URL send failed: %s", err_rsp);
+            s_pdp_ok = false;
+            goto done;
+        }
+        strncpy(s_last_url, url, sizeof(s_last_url) - 1);
+        s_last_url[sizeof(s_last_url) - 1] = '\0';
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+
+    snprintf(cmd, sizeof(cmd), "AT+QHTTPPOST=%u,20,20", (unsigned)strlen(json_body));
+    if (!modem_at(cmd, "CONNECT", err_rsp, sizeof(err_rsp), 20000)) {
         ESP_LOGW(TAG, "QHTTPPOST connect failed: %s", err_rsp);
-        /* Test raw TCP to Render IP:443 & Google:443 to detect APN firewall, then rotate APN */
-        char d[160] = {0};
-        modem_at("AT+QIOPEN=1,0,\"TCP\",\"216.24.57.16\",443,0,0", "+QIOPEN:", d, sizeof(d), 8000);
-        ESP_LOGW(TAG, "Raw TCP 216.24.57.16:443 -> %s", d);
-        modem_at("AT+QICLOSE=0", "OK", NULL, 0, 2000);
-        ensure_pdp_active(true);
+        s_last_url[0] = '\0';
+        s_pdp_ok = false;
+        if (++s_consec_fail >= 3) {
+            /* After 3 consecutive failures, probe raw TCP:443 to detect APN firewall & rotate APN */
+            char d[160] = {0};
+            modem_at("AT+QIOPEN=1,0,\"TCP\",\"216.24.57.16\",443,0,0", "+QIOPEN:", d, sizeof(d), 8000);
+            ESP_LOGW(TAG, "Raw TCP 216.24.57.16:443 -> %s", d);
+            modem_at("AT+QICLOSE=0", "OK", NULL, 0, 2000);
+            s_pdp_ok = ensure_pdp_active(true);
+            s_consec_fail = 0;
+        }
         goto done;
     }
 
     char post_rsp[256] = {0};
-    if (!modem_send_raw(json_body, strlen(json_body), "+QHTTPPOST:", post_rsp, sizeof(post_rsp), 30000)) {
+    if (!modem_send_raw(json_body, strlen(json_body), "+QHTTPPOST:", post_rsp, sizeof(post_rsp), 20000)) {
         ESP_LOGW(TAG, "QHTTPPOST timeout/err: %s", post_rsp);
+        s_last_url[0] = '\0';
         goto done;
     }
 
@@ -276,12 +296,16 @@ static bool http_post_json(const char *path, const char *json_body, int *http_co
     if (http_code_out) *http_code_out = code;
     if (err != 0) {
         ESP_LOGW(TAG, "QHTTPPOST err=%d code=%d", err, code);
+        s_last_url[0] = '\0';
+        s_pdp_ok = false;
         goto done;
     }
 
+    s_consec_fail = 0;
+
     if (resp_body && resp_sz > 0) {
         resp_body[0] = '\0';
-        modem_at("AT+QHTTPREAD=10", "+QHTTPREAD:", resp_body, resp_sz, 5000);
+        modem_at("AT+QHTTPREAD=10", "+QHTTPREAD:", resp_body, resp_sz, 3000);
     }
     result = true;
 
@@ -472,9 +496,9 @@ static void tcu_http_task(void *arg)
                         cJSON_Delete(parsed);
                     }
                 }
-                /* Drain up to 3 buffered offline frames now that link is healthy */
+                /* Drain 1 buffered offline frame per cycle so live updates stay snappy */
                 if (s_off_count > 0) {
-                    offline_drain_batch(3);
+                    offline_drain_batch(1);
                 }
             } else {
                 /* Link down or server unreachable — keep frame in offline ring buffer */
@@ -485,7 +509,7 @@ static void tcu_http_task(void *arg)
 
         int64_t elapsed_ms = (esp_timer_get_time() - t0) / 1000LL;
         int64_t rem_ms = TCU_HTTP_POST_INTERVAL_MS - elapsed_ms;
-        if (rem_ms < 500LL) rem_ms = 500LL;
+        if (rem_ms < 100LL) rem_ms = 100LL;
         vTaskDelay(pdMS_TO_TICKS((uint32_t)rem_ms));
     }
 }

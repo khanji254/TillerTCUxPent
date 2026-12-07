@@ -21,7 +21,7 @@ extern "C" {
 #endif
 
 #ifndef TCU_HTTP_POST_INTERVAL_MS
-#define TCU_HTTP_POST_INTERVAL_MS  5000
+#define TCU_HTTP_POST_INTERVAL_MS  2500
 #endif
 
 /** Start the background 5-second HTTP/HTTPS provisioning & telemetry task. */
