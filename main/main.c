@@ -63,16 +63,28 @@ static uint8_t  s_sample[SAMPLE_HDR_BYTES + 2 * (SCAN_LAST_ADDR - SCAN_FIRST_ADD
 /* --------------------------------------------------------------------- LEDs */
 static void leds_init(void)
 {
+    /* Hold key switch (PIN_TRIKE_PWR / GPIO21) ON by default without boot glitch */
+    gpio_hold_dis(PIN_TRIKE_PWR);
+    gpio_set_level(PIN_TRIKE_PWR, 1);
+    gpio_config_t pwr_io = {
+        .pin_bit_mask = (1ULL << PIN_TRIKE_PWR),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&pwr_io);
+    gpio_set_level(PIN_TRIKE_PWR, 1);
+    gpio_hold_en(PIN_TRIKE_PWR);
+
     gpio_config_t io = {
-        .pin_bit_mask = (1ULL << PIN_LED_RED) | (1ULL << PIN_LED_GREEN) | (1ULL << PIN_LED_BLUE) |
-                        (1ULL << PIN_TRIKE_PWR),
+        .pin_bit_mask = (1ULL << PIN_LED_RED) | (1ULL << PIN_LED_GREEN) | (1ULL << PIN_LED_BLUE),
         .mode = GPIO_MODE_OUTPUT,
     };
     gpio_config(&io);
     gpio_set_level(PIN_LED_RED, 1);
     gpio_set_level(PIN_LED_GREEN, 0);
     gpio_set_level(PIN_LED_BLUE, 0);
-    gpio_set_level(PIN_TRIKE_PWR, 1);
 }
 
 static void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
