@@ -188,17 +188,17 @@ static bool modem_send_raw(const char *data, size_t len, const char *expect, cha
 
 static size_t s_apn_idx = 0;
 
-/* Ensure PDP context 1 is active with a valid IP; tries APNs in rotation */
+/* Ensure PDP context 1 is active with a valid IP; tries original IoT SIM APN first */
 static bool ensure_pdp_active(bool force_next_apn)
 {
     char rsp[160] = {0};
-    if (!force_next_apn &&
+    if (!force_next_apn && s_pdp_ok &&
         modem_at("AT+QIACT?", "OK", rsp, sizeof(rsp), 3000) &&
         strstr(rsp, "+QIACT: 1,1,")) {
         return true;
     }
 
-    const char *apns[] = { "safaricom", "internet", "iot.safaricom.com", "" };
+    const char *apns[] = { "iot.safaricom.com", "safaricomiot", "safaricom", "internet", "" };
     const size_t n_apns = sizeof(apns) / sizeof(apns[0]);
     if (force_next_apn) {
         s_apn_idx = (s_apn_idx + 1) % n_apns;
@@ -271,11 +271,6 @@ static bool http_post_json(const char *path, const char *json_body, int *http_co
         s_last_url[0] = '\0';
         s_pdp_ok = false;
         if (++s_consec_fail >= 3) {
-            /* After 3 consecutive failures, probe raw TCP:443 to detect APN firewall & rotate APN */
-            char d[160] = {0};
-            modem_at("AT+QIOPEN=1,0,\"TCP\",\"216.24.57.16\",443,0,0", "+QIOPEN:", d, sizeof(d), 8000);
-            ESP_LOGW(TAG, "Raw TCP 216.24.57.16:443 -> %s", d);
-            modem_at("AT+QICLOSE=0", "OK", NULL, 0, 2000);
             s_pdp_ok = ensure_pdp_active(true);
             s_consec_fail = 0;
         }

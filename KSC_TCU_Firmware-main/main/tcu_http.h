@@ -17,7 +17,7 @@ extern "C" {
  *   Render: "https://kilikawi-smart-dashboard.onrender.com"
  */
 #ifndef TCU_HTTP_BASE_URL
-#define TCU_HTTP_BASE_URL          "https://kilikawi-backend-3enm.onrender.com"
+#define TCU_HTTP_BASE_URL          "https://cmzlooiqfotybnriydpk.supabase.co/functions/v1/tcu-relay"
 #endif
 
 #ifndef TCU_HTTP_POST_INTERVAL_MS

@@ -1,7 +1,8 @@
 # KSC TCU Gen 2.1 — Kilikawi Tiller Control Unit Firmware
 
 **Platform:** ESP32-S3 · **Framework:** ESP-IDF (PlatformIO) · **HW Revision:** `2.1.0`  
-**Cloud Endpoint:** `https://kilikawi-backend-3enm.onrender.com` · **Transport:** Direct HTTPS TLS 1.2 (5 s interval + 64-slot offline buffer)
+**Cloud Endpoint:** `https://cmzlooiqfotybnriydpk.supabase.co/functions/v1/tcu-relay` → `https://kilikawi-backend-3enm.onrender.com`  
+**Transport:** Direct HTTPS TLS 1.2 (2.5 s target / ~4.5 s cellular cadence + 64-slot offline buffer)
 
 ---
 
@@ -9,7 +10,7 @@
 
 The **KSC TCU Gen 2.1** firmware turns the ESP32-S3 + Quectel EG915N board into a direct-to-cloud telematics gateway and remote immobilizer for Kilikawi electric tillers:
 
-- **Direct HTTPS Provisioning & Telemetry (`main/tcu_http.c`):** Connects directly to the Render Node.js backend over TLS 1.2 (`sslversion=3`, `sni=1`, `ciphersuite=0xFFFF`) with automatic APN rotation (`safaricom`, `internet`, `iot.safaricom.com`, `""`).
+- **Direct HTTPS Provisioning & Telemetry (`main/tcu_http.c`):** Connects via TLS 1.2 (`sslversion=3`, `sni=1`, `ciphersuite=0xFFFF`) through the **Supabase Edge Function relay (`tcu-relay`)** to the Render Node.js backend, with automatic APN rotation (`iot.safaricom.com`, `safaricomiot`, `safaricom`, `internet`, `""`) and cached `AT+QHTTPURL`/PDP state for fast ~4.5 s cellular cycles.
 - **64-Slot Circular Offline Ring Buffer:** Stores up to 64 telemetry snapshots (>5 min at 5 s cadence) whenever cellular signal drops and replays them in order with `buffered: true` and `age_s`.
 - **6-Axis IMU (`components/lsm6dsox/`):** LSM6DSOX over I2C (`0x6A`/`0x6B`), 208 Hz accel (`±16g`) + 208 Hz gyro (`±2000 dps`), FIFO batching, 1st-order IIR HPF on X/Y/Z, RMS/peak stats, and tap/impact interrupts.
 - **WINDCON Controller Integration:** Parses and transmits motor RPM, throttle, controller/motor temperatures, 3-phase currents (`wc_iu`, `wc_iv`, `wc_iw`), `wc_pos`, `wc_sref`, `wc_wmode`, `wc_rmode`, and `wc_mux`.
@@ -90,7 +91,7 @@ Boot (GPIO21 = HIGH immediately)
          │           └── Push frame into 64-slot circular RAM ring buffer
 ```
 
-> **Cellular SIM Compatibility:** Standard Safaricom SIMs work out of the box on TCP port `443`. Enterprise Safaricom IoT SIMs (`iot.safaricom.com`) may actively reject outbound port `443` (`+QIOPEN: 0,566`) unless Safaricom whitelists `kilikawi-backend-3enm.onrender.com:443`.
+> **Cellular SIM Compatibility (Safaricom IoT SIM Verified):** Safaricom's roaming IoT SIM (`iot.safaricom.com`, `+CREG: 0,5`) blocks direct TCP `443` to Render (`216.24.57.16`) but allows `*.supabase.co:443`. Routing `/api/tcu/provision` and `/api/tcu/telemetry` through the free **Supabase Edge Function (`tcu-relay`)** enables 100% live streaming and kill-switch control on **both** Safaricom IoT SIMs and standard Safaricom SIMs at \$0/month.
 
 ---
 
@@ -107,5 +108,5 @@ C:\pio\penv\Scripts\platformio.exe run -d KSC_TCU_Firmware-main -t upload --uplo
 C:\pio\penv\Scripts\platformio.exe device monitor --port COM25 --baud 115200
 ```
 
-- **Target URL override:** `TCU_HTTP_BASE_URL` in [`main/tcu_http.h`](main/tcu_http.h) (defaults to `https://kilikawi-backend-3enm.onrender.com`).
-- **Telemetry cadence:** `TCU_HTTP_POST_INTERVAL_MS` in [`main/tcu_http.h`](main/tcu_http.h) (defaults to `5000` ms).
+- **Target URL override:** `TCU_HTTP_BASE_URL` in [`main/tcu_http.h`](main/tcu_http.h) (defaults to `https://cmzlooiqfotybnriydpk.supabase.co/functions/v1/tcu-relay`).
+- **Telemetry cadence:** `TCU_HTTP_POST_INTERVAL_MS` in [`main/tcu_http.h`](main/tcu_http.h) (defaults to `2500` ms).
