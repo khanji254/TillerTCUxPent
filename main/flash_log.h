@@ -1,12 +1,6 @@
 /**
  * @file flash_log.h
- * @brief Tiny raw circular log in the "datalog" flash partition.
- *
- * Layout: partition = N sectors of 4096 B.
- *   Sector header (16 B): magic 'WDLG', seq (u32), boot_id (u32), check (u32)
- *   then packed records: { magic 0xA55A, type u8, flags u8, len u16, crc16 } + payload.
- * Erased flash (0xFF) marks the end of a sector's records. A fresh sector is
- * started on every boot, so a torn write can only damage the tail of one sector.
+ * @brief Plain-CSV logger on wear-leveled FATFS ("datalog" partition) + thread-safe live telemetry snapshot.
  */
 #pragma once
 
@@ -14,27 +8,64 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define FL_SECTOR_SIZE   4096
-#define FL_MAX_PAYLOAD   1100
-
-/** Overwrite oldest data when the partition is full (1) or stop logging (0). */
-#ifndef FL_RING_MODE
-#define FL_RING_MODE     1
-#endif
-
 typedef enum {
-    FL_REC_BOOT   = 1,  /**< boot_id, reset reason, flash size, period            */
-    FL_REC_TIME   = 2,  /**< epoch_ms <-> uptime_us anchor + source + lat/lon     */
-    FL_REC_LAYOUT = 3,  /**< list of {addr,count} blocks used by the SAMPLE rows  */
-    FL_REC_SAMPLE = 4,  /**< raw register words                                    */
-    FL_REC_NOTE   = 5,  /**< ASCII text event                                      */
+    FL_REC_BOOT   = 1,
+    FL_REC_TIME   = 2,
+    FL_REC_LAYOUT = 3,
+    FL_REC_SAMPLE = 4,
+    FL_REC_NOTE   = 5,
 } fl_rec_type_t;
 
-esp_err_t flash_log_init(void);
-esp_err_t flash_log_append(uint8_t type, const void *payload, uint16_t len);
+typedef struct {
+    bool     controller_connected;
+    char     mux_label[24];
+    int      nblocks;
+    int      total_words;
+    uint32_t seq;
+    int      fails;
+    uint64_t uptime_us;
 
-uint32_t flash_log_boot_id(void);
-uint32_t flash_log_partition_size(void);
-uint32_t flash_log_sector_count(void);
-uint32_t flash_log_current_sector(void);
-bool     flash_log_is_full(void);
+    /* Decoded WINDCON telemetry */
+    float    vbus_v;
+    uint16_t soc_pct;
+    int16_t  ctemp_c;
+    int16_t  mtemp_c;
+    int16_t  thr_mv;
+    int16_t  brk_mv;
+    int16_t  spd_rpm;
+    float    road_kmh;
+    float    ibus_a;
+    float    imot_a;
+    uint16_t stat;
+    uint16_t io;
+    uint16_t flt;
+    bool     locked;
+    char     gear[8];
+} fl_live_data_t;
+
+typedef struct {
+    bool     has_time;
+    uint8_t  source;
+    uint8_t  nsat;
+    char     utc_str[32];
+    double   lat;
+    double   lon;
+} fl_time_info_t;
+
+esp_err_t   flash_log_init(void);
+esp_err_t   flash_log_append(uint8_t type, const void *payload, uint16_t len);
+
+void        flash_log_update_live(const fl_live_data_t *live);
+void        flash_log_get_live(fl_live_data_t *out);
+void        flash_log_get_time_info(uint64_t now_uptime_us, fl_time_info_t *out);
+void        flash_log_get_storage(uint64_t *file_bytes, uint64_t *free_bytes,
+                                  uint64_t *total_bytes, uint32_t *samples,
+                                  uint32_t *boot_id);
+
+esp_err_t   flash_log_download_begin(uint64_t *file_bytes_out);
+void        flash_log_download_end(void);
+const char *flash_log_csv_path(void);
+
+esp_err_t   flash_log_clear(void);
+uint32_t    flash_log_boot_id(void);
+bool        flash_log_is_downloading(void);
