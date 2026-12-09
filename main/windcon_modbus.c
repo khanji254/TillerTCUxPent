@@ -13,6 +13,7 @@
 #include "driver/uart.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include <stdbool.h>
 #include <stdio.h>
@@ -20,8 +21,11 @@
 
 #define STATION         0x01
 #define FUNC_READ       0x03
+#define FUNC_WRITE      0x06
 #define RX_BUF_MAX      320
 #define FRAME_CHARS_MAX ((3 + 2 * WC_MAX_WORDS + 1) * 2 + 8)
+
+static SemaphoreHandle_t s_bus_mutex = NULL;
 
 typedef struct {
     uint8_t     sel_a;
@@ -234,6 +238,7 @@ static int read_frame(uint8_t *buf, size_t max, size_t min_len, uint32_t timeout
 wc_status_t wc_read_words(uint16_t addr, uint16_t count, uint16_t *out, int attempts)
 {
     if (count == 0 || count > WC_MAX_WORDS) return WC_ERR_FRAME;
+    if (s_bus_mutex) xSemaphoreTake(s_bus_mutex, portMAX_DELAY);
 
     uint8_t body[6] = {STATION, FUNC_READ, (uint8_t)(addr >> 8), (uint8_t)addr,
                        (uint8_t)(count >> 8), (uint8_t)count};
@@ -258,9 +263,100 @@ wc_status_t wc_read_words(uint16_t addr, uint16_t count, uint16_t *out, int atte
             continue;
         }
         wc_status_t st = parse_response(rx, n, count, out);
-        if (st == WC_OK || st == WC_ERR_EXCEPTION) return st;
+        if (st == WC_OK || st == WC_ERR_EXCEPTION) {
+            if (s_bus_mutex) xSemaphoreGive(s_bus_mutex);
+            return st;
+        }
         last = st;
     }
+    if (s_bus_mutex) xSemaphoreGive(s_bus_mutex);
+    return last;
+}
+
+static bool try_decode_write_echo(const char *a, size_t avail, uint16_t addr, uint16_t value)
+{
+    uint8_t d[7];
+    if (avail < 14) return false;
+    for (int i = 0; i < 7; i++) {
+        if (!hex_byte(a[i * 2], a[i * 2 + 1], &d[i])) return false;
+    }
+    if (d[0] != STATION || d[1] != FUNC_WRITE) return false;
+    if (d[6] != lrc8(d, 6)) return false;
+    uint16_t r_addr = (uint16_t)(((uint16_t)d[2] << 8) | d[3]);
+    uint16_t r_val  = (uint16_t)(((uint16_t)d[4] << 8) | d[5]);
+    return (r_addr == addr && r_val == value);
+}
+
+wc_status_t wc_write_word(uint16_t addr, uint16_t value, int attempts)
+{
+    if (s_bus_mutex) xSemaphoreTake(s_bus_mutex, portMAX_DELAY);
+
+    uint8_t body[6] = {STATION, FUNC_WRITE, (uint8_t)(addr >> 8), (uint8_t)addr,
+                       (uint8_t)(value >> 8), (uint8_t)value};
+    char tx[24];
+    int  tx_len = snprintf(tx, sizeof(tx), ":%02X%02X%04X%04X%02X\r\n", body[0], body[1],
+                           (unsigned)addr, (unsigned)value, lrc8(body, sizeof(body)));
+
+    uint8_t rx[RX_BUF_MAX];
+    wc_status_t last = WC_ERR_TIMEOUT;
+    for (int a = 0; a < attempts; a++) {
+        uart_flush_input(RS485_UART_NUM);
+        uart_write_bytes(RS485_UART_NUM, tx, (size_t)tx_len);
+        uart_wait_tx_done(RS485_UART_NUM, pdMS_TO_TICKS(20));
+
+        int n = read_frame(rx, sizeof(rx), 12, 80);
+        if (n <= 0) {
+            last = WC_ERR_TIMEOUT;
+            continue;
+        }
+        char clean[RX_BUF_MAX];
+        int cl = (n < RX_BUF_MAX - 1) ? n : (RX_BUF_MAX - 1);
+        for (int i = 0; i < cl; i++) {
+            uint8_t b = rx[i] & 0x7F;
+            clean[i]  = b ? (char)b : '.';
+        }
+        clean[cl] = '\0';
+
+        /* Normal echo "0106..." or clipped ":0" -> "106..." or ":01" -> "06..." */
+        for (int i = 0; i + 14 <= cl; i++) {
+            if (clean[i] == '0' && clean[i + 1] == '1' && clean[i + 2] == '0' && clean[i + 3] == '6' &&
+                try_decode_write_echo(&clean[i], (size_t)(cl - i), addr, value)) {
+                if (s_bus_mutex) xSemaphoreGive(s_bus_mutex);
+                return WC_OK;
+            }
+        }
+        char fx[20];
+        for (int i = 0; i + 13 <= cl; i++) {
+            if (clean[i] == '1' && clean[i + 1] == '0' && clean[i + 2] == '6') {
+                fx[0] = '0';
+                memcpy(&fx[1], &clean[i], 13);
+                if (try_decode_write_echo(fx, 14, addr, value)) {
+                    if (s_bus_mutex) xSemaphoreGive(s_bus_mutex);
+                    return WC_OK;
+                }
+            }
+        }
+        for (int i = 0; i + 12 <= cl; i++) {
+            if (clean[i] == '0' && clean[i + 1] == '6') {
+                fx[0] = '0';
+                fx[1] = '1';
+                memcpy(&fx[2], &clean[i], 12);
+                if (try_decode_write_echo(fx, 14, addr, value)) {
+                    if (s_bus_mutex) xSemaphoreGive(s_bus_mutex);
+                    return WC_OK;
+                }
+            }
+        }
+        /* Exception reply "0186..." */
+        for (int i = 0; i + 8 <= cl; i++) {
+            if (clean[i] == '0' && clean[i + 1] == '1' && clean[i + 2] == '8' && clean[i + 3] == '6') {
+                if (s_bus_mutex) xSemaphoreGive(s_bus_mutex);
+                return WC_ERR_EXCEPTION;
+            }
+        }
+        last = WC_ERR_FRAME;
+    }
+    if (s_bus_mutex) xSemaphoreGive(s_bus_mutex);
     return last;
 }
 
@@ -276,16 +372,19 @@ const char *wc_mux_label(int idx)
 void wc_mux_select(int idx)
 {
     if (idx < 0 || idx >= 3) return;
+    if (s_bus_mutex) xSemaphoreTake(s_bus_mutex, portMAX_DELAY);
     gpio_set_level(RS485_MUX_SEL_A, 1);
     gpio_set_level(RS485_MUX_SEL_B, 1);
     vTaskDelay(pdMS_TO_TICKS(5));
     gpio_set_level(RS485_MUX_SEL_A, s_mux[idx].sel_a);
     gpio_set_level(RS485_MUX_SEL_B, s_mux[idx].sel_b);
     vTaskDelay(pdMS_TO_TICKS(15));
+    if (s_bus_mutex) xSemaphoreGive(s_bus_mutex);
 }
 
 void wc_init(void)
 {
+    if (!s_bus_mutex) s_bus_mutex = xSemaphoreCreateMutex();
     gpio_config_t io = {
         .pin_bit_mask = (1ULL << RS485_MUX_SEL_A) | (1ULL << RS485_MUX_SEL_B),
         .mode         = GPIO_MODE_OUTPUT,

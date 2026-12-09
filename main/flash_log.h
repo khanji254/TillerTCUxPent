@@ -32,9 +32,14 @@ typedef enum {
 
 esp_err_t flash_log_init(void);
 esp_err_t flash_log_append(uint8_t type, const void *payload, uint16_t len);
+/** Erase ONLY the written sectors (0..used_sectors-1) and reset to sector 0. */
+esp_err_t flash_log_erase_used(void);
+/** Thread-safe read of a single 4096-byte sector (or prefix) for Wi-Fi AP download. */
+esp_err_t flash_log_read_sector(uint32_t sector_idx, void *out_buf, size_t len);
 
 uint32_t flash_log_boot_id(void);
 uint32_t flash_log_partition_size(void);
 uint32_t flash_log_sector_count(void);
+uint32_t flash_log_used_sectors(void);
 uint32_t flash_log_current_sector(void);
 bool     flash_log_is_full(void);

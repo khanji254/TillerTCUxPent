@@ -38,6 +38,7 @@ typedef struct __attribute__((packed)) {
 static const esp_partition_t *s_part;
 static SemaphoreHandle_t      s_mutex;
 static uint32_t s_nsec;
+static uint32_t s_used_sectors;
 static uint32_t s_cur_sec;
 static uint32_t s_cur_off;
 static uint32_t s_seq;
@@ -74,7 +75,7 @@ esp_err_t flash_log_init(void)
     s_mutex = xSemaphoreCreateMutex();
     s_nsec  = s_part->size / FL_SECTOR_SIZE;
 
-    uint32_t max_seq = 0, max_boot = 0, max_sec = 0, valid = 0;
+    uint32_t max_seq = 0, max_boot = 0, max_sec = 0, highest_valid_idx = 0, valid = 0;
     for (uint32_t i = 0; i < s_nsec; i++) {
         sec_hdr_t h;
         if (esp_partition_read(s_part, (size_t)i * FL_SECTOR_SIZE, &h, sizeof(h)) != ESP_OK) {
@@ -84,6 +85,7 @@ esp_err_t flash_log_init(void)
             continue;
         }
         valid++;
+        highest_valid_idx = i;
         if (h.boot_id > max_boot) max_boot = h.boot_id;
         if (h.seq > max_seq) {
             max_seq = h.seq;
@@ -91,16 +93,19 @@ esp_err_t flash_log_init(void)
         }
     }
 
-    s_have_data = (valid > 0);
-    s_seq       = max_seq;
-    s_cur_sec   = max_sec;
-    s_boot_id   = max_boot + 1;
-    s_open      = false;
-    s_full      = false;
+    s_have_data    = (valid > 0);
+    s_used_sectors = (valid > 0) ? (highest_valid_idx + 1) : 0;
+    s_seq          = max_seq;
+    /* Never overwrite existing sectors on boot unless partition genuinely wrapped */
+    s_cur_sec      = (valid > 0 && valid < s_nsec) ? highest_valid_idx : max_sec;
+    s_boot_id      = max_boot + 1;
+    s_open         = false;
+    s_full         = false;
 
-    ESP_LOGI(TAG, "partition 0x%06" PRIx32 " + %" PRIu32 " B = %" PRIu32 " sectors | existing sectors=%" PRIu32
+    ESP_LOGI(TAG, "partition 0x%06" PRIx32 " + %" PRIu32 " B = %" PRIu32 " sectors | used=%" PRIu32
                   " | newest seq=%" PRIu32 " @ sector %" PRIu32 " | this boot_id=%" PRIu32,
-             (uint32_t)s_part->address, (uint32_t)s_part->size, s_nsec, valid, max_seq, max_sec, s_boot_id);
+             (uint32_t)s_part->address, (uint32_t)s_part->size, s_nsec, s_used_sectors,
+             max_seq, s_cur_sec, s_boot_id);
     return ESP_OK;
 }
 
@@ -140,6 +145,9 @@ static bool open_next_sector(void)
     s_cur_off   = SEC_HDR_SIZE;
     s_have_data = true;
     s_open      = true;
+    if (next + 1 > s_used_sectors) {
+        s_used_sectors = next + 1;
+    }
     return true;
 }
 
@@ -188,8 +196,45 @@ esp_err_t flash_log_append(uint8_t type, const void *payload, uint16_t len)
     return err;
 }
 
+esp_err_t flash_log_erase_used(void)
+{
+    if (!s_part) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    uint32_t to_erase = s_used_sectors;
+    esp_err_t err = ESP_OK;
+    if (to_erase > 0) {
+        size_t bytes = (size_t)to_erase * FL_SECTOR_SIZE;
+        ESP_LOGW(TAG, "Erasing ONLY %" PRIu32 " used sectors (%u bytes)...", to_erase, (unsigned)bytes);
+        err = esp_partition_erase_range(s_part, 0, bytes);
+    }
+    if (err == ESP_OK) {
+        s_used_sectors = 0;
+        s_cur_sec      = 0;
+        s_cur_off      = 0;
+        s_seq          = 0;
+        s_have_data    = false;
+        s_open         = false;
+        s_full         = false;
+        s_boot_id++;
+    }
+    xSemaphoreGive(s_mutex);
+    return err;
+}
+
+esp_err_t flash_log_read_sector(uint32_t sector_idx, void *out_buf, size_t len)
+{
+    if (!s_part || !out_buf || sector_idx >= s_nsec || len > FL_SECTOR_SIZE) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    esp_err_t err = esp_partition_read(s_part, (size_t)sector_idx * FL_SECTOR_SIZE, out_buf, len);
+    xSemaphoreGive(s_mutex);
+    return err;
+}
+
 uint32_t flash_log_boot_id(void)           { return s_boot_id; }
 uint32_t flash_log_partition_size(void)    { return s_part ? (uint32_t)s_part->size : 0; }
 uint32_t flash_log_sector_count(void)      { return s_nsec; }
+uint32_t flash_log_used_sectors(void)      { return s_used_sectors; }
 uint32_t flash_log_current_sector(void)    { return s_cur_sec; }
 bool     flash_log_is_full(void)           { return s_full; }

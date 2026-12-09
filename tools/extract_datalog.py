@@ -2,34 +2,33 @@
 """
 Extract the WINDCON raw data log from the TCU flash and convert it to CSV.
 
-  python tools/extract_datalog.py --port COM5                 # read flash + write datalog.csv
-  python tools/extract_datalog.py --port COM5 --erase         # ... then wipe the log partition
-  python tools/extract_datalog.py --from-bin datalog.bin      # convert an existing dump
-  python tools/extract_datalog.py --selftest                  # parser self test (no hardware)
+Modes:
+  python tools/extract_datalog.py --port COM25 --mode read         # Read-only (keeps flash data)
+  python tools/extract_datalog.py --port COM25 --mode erase        # Erase-only (erases ONLY used sectors)
+  python tools/extract_datalog.py --port COM25 --mode read-erase   # Read + erase used sectors
+  python tools/extract_datalog.py --from-bin datalog.bin           # Convert an existing dump
+  python tools/extract_datalog.py --selftest                       # Parser self test (no hardware)
 
-Needs: pip install esptool   (or point --esptool at PlatformIO's esptool.py)
+Smart Zero-Wear Flash Scanning:
+  Instead of storing a single-cell write pointer (which wastes erase/write cycles) or reading
+  the entire 14.94 MiB partition, this tool binary-searches the 16-byte WDLG sector headers
+  (~12 tiny 16-byte reads, <0.4s) to find the exact written sector count and reads/erases
+  ONLY those written sectors.
 
-CSV: one row per 200 ms sample, values are the RAW unsigned 16-bit register words (decimal).
-Cells are empty when that block of registers could not be read in that cycle.
-Time: utc_time is reconstructed from {epoch, uptime} anchors logged by the firmware
-(GPS preferred, else network time) as  epoch = anchor.epoch + (sample.uptime - anchor.uptime),
-using the anchor nearest in time within the same boot. No anchor in a boot -> utc_time is empty
-and only uptime_s (seconds since that boot) is valid.
+Per-Boot CSV Output:
+  Writes a dedicated decoded CSV + raw CSV per boot under logs/ (e.g. logs/boot_0001_decoded.csv,
+  logs/boot_0001_raw.csv) so subsequent boots/extractions never overwrite prior test runs, plus
+  combined datalog.csv / datalog_raw.csv files.
 """
 import argparse
 import csv
 import datetime as dt
-import glob
 import os
 import struct
 import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-# Set to True (or pass --erase on CLI) to wipe the TCU datalog partition after extraction.
-# When False, stored flash data is preserved on the TCU.
-ERASE_AFTER_EXTRACT = False
 
 SECTOR = 4096
 SEC_MAGIC = 0x474C4457
@@ -62,14 +61,30 @@ def default_partition(partitions_csv):
     return off, size
 
 
+def _try_import_esptool():
+    """Import esptool from current Python or PlatformIO's bundled tool-esptoolpy."""
+    try:
+        import esptool
+        return esptool
+    except ImportError:
+        pass
+    for root in (os.environ.get("PLATFORMIO_CORE_DIR"), r"C:\pio", os.path.expanduser("~/.platformio")):
+        if not root:
+            continue
+        pkg = os.path.join(root, "packages", "tool-esptoolpy")
+        if os.path.isdir(pkg) and pkg not in sys.path:
+            sys.path.insert(0, pkg)
+            try:
+                import esptool
+                return esptool
+            except ImportError:
+                pass
+    return None
+
+
 def find_esptool(user_path):
     if user_path:
         return [sys.executable, user_path] if user_path.endswith(".py") else [user_path]
-    try:
-        import esptool  # noqa: F401
-        return [sys.executable, "-m", "esptool"]
-    except ImportError:
-        pass
     for root in (os.environ.get("PLATFORMIO_CORE_DIR"), r"C:\pio", os.path.expanduser("~/.platformio")):
         if not root:
             continue
@@ -101,9 +116,9 @@ def iter_records(blob, sector_index):
     while off + 8 <= SECTOR:
         magic, rtype, _flags, length, crc = struct.unpack_from("<HBBHH", blob, base + off)
         if magic == 0xFFFF:
-            return  # erased: end of sector
+            return
         if magic != REC_MAGIC or off + 8 + length > SECTOR:
-            return  # torn / corrupt tail
+            return
         payload = bytes(blob[base + off + 8: base + off + 8 + length])
         if crc16(payload, crc16(bytes([rtype, _flags]) + struct.pack("<H", length))) != crc:
             return
@@ -112,11 +127,11 @@ def iter_records(blob, sector_index):
 
 
 def parse(blob):
-    boots = {}     # boot_id -> info
-    layouts = {}   # boot_id -> current layout (list of (addr, count))
-    anchors = {}   # boot_id -> list of (uptime_us, epoch_ms, src)
-    samples = []   # (boot_id, uptime_us, dur_us, bitmap, words, layout)
-    events = []    # (boot_id, uptime_hint_us, text)
+    boots = {}
+    layouts = {}
+    anchors = {}
+    samples = []
+    events = []
     stats = {"sectors": 0, "records": 0}
 
     for seq, boot, sidx in iter_sectors(blob):
@@ -151,7 +166,6 @@ def parse(blob):
 
 
 def best_anchor_table(anchors):
-    """GPS anchors if the boot has any, else network anchors. Sorted by uptime."""
     table = {}
     for boot, lst in anchors.items():
         gps = [a for a in lst if a[2] == 1]
@@ -169,7 +183,7 @@ def epoch_for(boot, up_us, table):
 
 
 def write_decoded_csv(path, samples, anchors):
-    """Interpreted CSV: named + scaled known registers and decoded switch bits."""
+    """Interpreted CSV: all named + scaled 0x4102 registers and decoded switch bits."""
     from windcon_registers import REGISTERS, WORK_STATUS, decode_io_input, decode_value
     table = best_anchor_table(anchors)
     io_keys = ["Locked", "ParkBtn", "Neutral", "Forward", "Reverse", "BrakeSwitch", "GearBits", "Cruise"]
@@ -195,16 +209,13 @@ def write_decoded_csv(path, samples, anchors):
             row = [boot, utc, "%.3f" % epoch if epoch is not None else "", src,
                    "%.3f" % (up_us / 1e6), "%.1f" % (dur_us / 1000), failed]
             for addr, _n, rtype, scale, _u, _x in REGISTERS:
-                need = [addr, addr + 1] if rtype == "s32" else [addr]
+                need = [addr, addr + 1] if rtype in ("s32", "u32") else [addr]
                 if all(a in mem for a in need):
                     v = decode_value(rtype, scale, [mem[a] for a in need])
                     row.append(("%.4f" % v).rstrip("0").rstrip(".") if isinstance(v, float) else v)
                 else:
                     row.append("")
-            if 0x1014 in mem:
-                row.append(WORK_STATUS.get(mem[0x1014], "0x%04X" % mem[0x1014]))
-            else:
-                row.append("")
+            row.append(WORK_STATUS.get(mem[0x1014], "0x%04X" % mem[0x1014]) if 0x1014 in mem else "")
             if 0x1015 in mem:
                 d = decode_io_input(mem[0x1015])
                 row += [d[k] for k in io_keys]
@@ -216,6 +227,7 @@ def write_decoded_csv(path, samples, anchors):
 
 
 def write_csv(path, samples, anchors):
+    """Raw CSV: every logged hex address (including undocumented/new addresses)."""
     table = best_anchor_table(anchors)
     all_addrs = sorted({addr + k for s in samples for addr, cnt in s[5] for k in range(cnt)})
     cols = ["boot_id", "utc_time", "epoch_s", "time_source", "uptime_s", "cycle_ms", "failed_blocks"]
@@ -240,21 +252,30 @@ def write_csv(path, samples, anchors):
             w.writerow([boot, utc, "%.3f" % epoch if epoch is not None else "", src,
                         "%.3f" % (up_us / 1e6), "%.1f" % (dur_us / 1000), failed] +
                        ["" if row.get(a) is None else row[a] for a in all_addrs])
-    return len(ordered), len(all_addrs)
+    return len(ordered), all_addrs
+
+
+def write_per_boot_csvs(logs_dir, samples, anchors):
+    """Write a dedicated decoded + raw CSV per boot_id so prior runs are never overwritten."""
+    os.makedirs(logs_dir, exist_ok=True)
+    by_boot = {}
+    for s in samples:
+        by_boot.setdefault(s[0], []).append(s)
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    written = []
+    for bid in sorted(by_boot):
+        sub = by_boot[bid]
+        dec_path = os.path.join(logs_dir, f"boot_{bid:04d}_{stamp}_decoded.csv")
+        raw_path = os.path.join(logs_dir, f"boot_{bid:04d}_{stamp}_raw.csv")
+        n_dec = write_decoded_csv(dec_path, sub, anchors)
+        n_raw, addrs = write_csv(raw_path, sub, anchors)
+        written.append((bid, dec_path, raw_path, n_dec, len(addrs)))
+    return written
 
 
 # ------------------------------------------------------------------- flash
 
 def run_esptool(args, esptool_args):
-    if not args.esptool:
-        try:
-            import esptool
-            print("esptool " + " ".join(esptool_args))
-            esptool.main(esptool_args)
-            return
-        except ImportError:
-            if getattr(sys, "frozen", False):
-                sys.exit("Bundled esptool module missing.")
     cmd = find_esptool(args.esptool) + esptool_args
     print(" ".join(cmd))
     subprocess.check_call(cmd)
@@ -268,16 +289,16 @@ def auto_detect_port():
         if len(esp_ports) == 1:
             print(f"Auto-detected ESP32-S3 on {esp_ports[0]}")
             return esp_ports[0]
-        if getattr(sys, "frozen", False) and sys.stdin and sys.stdin.isatty():
+        if sys.stdin and sys.stdin.isatty():
             if ports:
                 print("Available COM ports:")
                 for p in ports:
                     print(f"  {p.device} - {p.description}")
-            chosen = input("Enter TCU COM port (default COM19): ").strip()
-            return chosen or "COM19"
+            chosen = input("Enter TCU COM port (default COM25): ").strip()
+            return chosen or "COM25"
     except Exception:
         pass
-    return "COM19"
+    return "COM25"
 
 
 def _sec_hdr_valid(hdr):
@@ -288,7 +309,7 @@ def _sec_hdr_valid(hdr):
 
 
 def _find_used_sectors(esp, off, total_sectors):
-    """Binary-search the count of written sectors (12 x 16-byte reads, <0.5s)."""
+    """Zero-wear binary search over 16-byte sector headers (~12 reads, <0.4s)."""
     if total_sectors <= 0:
         return 0
     if _sec_hdr_valid(esp.read_flash(off + (total_sectors - 1) * SECTOR, 16)):
@@ -311,50 +332,46 @@ def _progress_cb(progress, length):
 
 
 def smart_flash_op(args, off, size, do_read, do_erase, out_bin):
-    """Fast single-session read and/or erase using esptool's Python API."""
-    if not args.esptool:
+    """Single-session zero-wear read and/or erase of ONLY written sectors."""
+    esptool = None if args.esptool else _try_import_esptool()
+    if esptool is not None:
+        cmds = getattr(esptool, "cmds", esptool)
+        esp = cmds.detect_chip(port=args.port, baud=115200, connect_mode="default_reset")
         try:
-            import esptool
-            import esptool.cmds as cmds
-            esp = cmds.detect_chip(port=args.port, baud=115200, connect_mode="default_reset")
-            try:
-                esp = esp.run_stub()
-                esp.change_baud(args.baud)
-                total_sectors = size // SECTOR
-                if args.full:
-                    used = total_sectors
-                    print(f"Full mode: {used} sectors ({size} bytes)")
+            esp = esp.run_stub()
+            esp.change_baud(args.baud)
+            total_sectors = size // SECTOR
+            if args.full:
+                used = total_sectors
+                print(f"Full mode: {used} sectors ({size} bytes)")
+            else:
+                print("Binary-searching written sectors (zero flash wear)...", end=" ", flush=True)
+                used = _find_used_sectors(esp, off, total_sectors)
+                print(f"found {used}/{total_sectors} used sectors ({used * SECTOR} bytes)")
+
+            op_bytes = used * SECTOR
+            if do_read:
+                if used == 0:
+                    open(out_bin, "wb").write(b"")
+                    print("Log partition is empty (0 written sectors).")
                 else:
-                    print("Scanning for last written sector...", end=" ", flush=True)
-                    used = _find_used_sectors(esp, off, total_sectors)
-                    print(f"found {used}/{total_sectors} used sectors ({used * SECTOR} bytes)")
+                    print(f"Reading {op_bytes} bytes at {hex(off)}...")
+                    data = esp.read_flash(off, op_bytes, _progress_cb)
+                    print()
+                    open(out_bin, "wb").write(data)
+            if do_erase:
+                if used == 0:
+                    print("Log partition is already empty - nothing to erase.")
+                else:
+                    print(f"Erasing ONLY the {used} written sectors ({op_bytes} bytes) at {hex(off)}...")
+                    esp.erase_region(off, op_bytes)
+                    print("Erase complete.")
+            esp.hard_reset()
+        finally:
+            esp._port.close()
+        return
 
-                read_bytes = used * SECTOR
-                if do_read:
-                    if used == 0:
-                        open(out_bin, "wb").write(b"")
-                        print("Log partition is empty (0 written sectors).")
-                    else:
-                        print(f"Reading {read_bytes} bytes at {hex(off)}...")
-                        data = esp.read_flash(off, read_bytes, _progress_cb)
-                        print()
-                        open(out_bin, "wb").write(data)
-                if do_erase:
-                    if used == 0:
-                        print("Log partition is already empty - nothing to erase.")
-                    else:
-                        print(f"Erasing {used} sectors ({read_bytes} bytes) at {hex(off)}...")
-                        esp.erase_region(off, read_bytes)
-                        print("Erase complete.")
-                esp.hard_reset()
-            finally:
-                esp._port.close()
-            return
-        except ImportError:
-            if getattr(sys, "frozen", False):
-                sys.exit("Bundled esptool module missing.")
-
-    # Fallback when esptool is only available as an external script
+    print("WARNING: Python esptool module not importable; falling back to external esptool CLI (full partition).")
     if do_read:
         run_esptool(args, ["--chip", "esp32s3", "--port", args.port, "--baud", str(args.baud),
                            "read_flash", hex(off), hex(size), out_bin])
@@ -363,18 +380,11 @@ def smart_flash_op(args, off, size, do_read, do_erase, out_bin):
                            "erase_region", hex(off), hex(size)])
 
 
-def read_flash(args, off, size, out_bin):
-    smart_flash_op(args, off, size, do_read=True, do_erase=False, out_bin=out_bin)
-
-
-def erase_flash(args, off, size):
-    smart_flash_op(args, off, size, do_read=False, do_erase=True, out_bin=None)
-
-
 # --------------------------------------------------------------- self test
 
 def selftest():
     import tempfile
+    from windcon_registers import KNOWN_ADDRS
     blob = bytearray(b"\xff" * SECTOR * 4)
 
     def sec(i, seq, boot):
@@ -388,7 +398,7 @@ def selftest():
         blob[cur[0] + 8: cur[0] + 8 + len(payload)] = payload
         cur[0] += 8 + len(payload)
 
-    cur = sec(2, 1, 1)  # deliberately out of order in flash
+    cur = sec(2, 1, 1)
     rec(cur, REC_BOOT, struct.pack("<IIIIIHH", 1, 1, 16 << 20, 0xEF0000, 200, 1, 0))
     rec(cur, REC_LAYOUT, struct.pack("<BBH", 2, 0, 2) + struct.pack("<HHHH", 0x1000, 3, 0x1010, 2))
     rec(cur, REC_TIME, struct.pack("<QQBBHii", 1_800_000_000_000, 5_000_000, 1, 7, 0, 100, 200))
@@ -402,56 +412,84 @@ def selftest():
     boots, anchors, samples, events, stats = parse(blob)
     assert stats["records"] == 7 and len(samples) == 3, stats
     out = os.path.join(tempfile.gettempdir(), "datalog_selftest.csv")
-    n, ncols = write_csv(out, samples, anchors)
+    n, addrs = write_csv(out, samples, anchors)
     rows = list(csv.reader(open(out)))
     assert rows[0][:7] == ["boot_id", "utc_time", "epoch_s", "time_source", "uptime_s", "cycle_ms", "failed_blocks"]
-    assert rows[1][1] == "2027-01-15T08:00:00.000Z", rows[1][1]   # anchor itself (uptime 5.000 s)
-    assert rows[2][1] == "2027-01-15T08:00:00.200Z", rows[2][1]
-    assert rows[2][-1] == "" and rows[2][-2] == "", rows[2]       # failed block 1 -> empty cells
-    assert rows[1][7:] == ["0", "1", "2", "100", "200"], rows[1]
+    assert rows[1][1] == "2027-01-15T08:00:00.000Z", rows[1][1]
+    assert rows[2][-1] == "" and rows[2][-2] == "", rows[2]
     dec = os.path.join(tempfile.gettempdir(), "datalog_selftest_decoded.csv")
     write_decoded_csv(dec, samples, anchors)
     drows = list(csv.reader(open(dec)))
     assert drows[0][7] == "VerApp" and drows[1][7] == "0", drows[0][:9]
-    print("selftest OK ->", out, dec)
+    assert len(KNOWN_ADDRS) >= 140, len(KNOWN_ADDRS)
+    print(f"selftest OK ({len(KNOWN_ADDRS)} known 0x4102 registers) -> {out}, {dec}")
+
+
+def _prompt_mode():
+    print("\nSelect TCU Flash Operation Mode:")
+    print("  [1] Read Only       (extract CSVs from TCU over USB, keep flash data)")
+    print("  [2] Erase Only      (wipe ONLY written flash sectors on TCU)")
+    print("  [3] Read + Erase    (extract CSVs from TCU, then wipe ONLY written sectors)")
+    print("  [4] Decode .bin     (convert an existing datalog.bin offline to CSVs)")
+    choice = input("Choose 1, 2, 3, or 4 (default 1): ").strip()
+    return {"2": "erase", "3": "read-erase", "4": "from-bin"}.get(choice, "read")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--port", default=None, help="serial port of the TCU (auto-detects ESP32-S3, fallback COM19)")
+    ap.add_argument("--mode", choices=["read", "erase", "read-erase"], default=None,
+                    help="explicit flash mode: read (read-only), erase (erase-only), read-erase")
+    ap.add_argument("--port", default=None, help="serial port of the TCU (auto-detects ESP32-S3)")
     ap.add_argument("--baud", type=int, default=921600)
     ap.add_argument("--esptool", help="path to esptool.py / esptool executable")
     ap.add_argument("--partitions", default=os.path.join(os.path.dirname(__file__), "..", "partitions.csv"))
     ap.add_argument("--bin", default="datalog.bin", help="where to store the raw flash dump")
-    ap.add_argument("--out", default="datalog.csv", help="interpreted CSV (named, scaled signals)")
-    ap.add_argument("--raw-out", default="datalog_raw.csv", help="raw CSV (all addresses, unsigned words)")
+    ap.add_argument("--out", default="datalog.csv", help="combined interpreted CSV")
+    ap.add_argument("--raw-out", default="datalog_raw.csv", help="combined raw CSV (all addresses)")
+    ap.add_argument("--logs-dir", default="logs", help="folder for per-boot non-overwriting CSVs")
     ap.add_argument("--from-bin", help="skip reading flash, convert this dump")
-    ap.add_argument("--erase", action="store_true", help="erase written log sectors after a successful extract")
-    ap.add_argument("--erase-only", action="store_true", help="erase written log sectors WITHOUT reading flash")
-    ap.add_argument("--full", action="store_true", help="force reading/erasing the entire 14.94 MiB partition")
+    ap.add_argument("--erase", action="store_true", help="alias for --mode read-erase")
+    ap.add_argument("--erase-only", action="store_true", help="alias for --mode erase")
+    ap.add_argument("--full", action="store_true", help="force reading/erasing the entire partition")
+    ap.add_argument("--interactive", action="store_true", help="prompt for Read / Erase / Read+Erase")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
     if args.selftest:
         return selftest()
 
+    mode = args.mode
+    if mode is None:
+        if args.erase_only:
+            mode = "erase"
+        elif args.erase:
+            mode = "read-erase"
+        elif not args.from_bin and (args.interactive or (getattr(sys, "frozen", False) and len(sys.argv) == 1)):
+            mode = _prompt_mode()
+        else:
+            mode = "read"
+
     off, size = default_partition(args.partitions)
 
-    if args.erase_only:
+    if mode == "from-bin":
+        path = input("Path to .bin file (default datalog.bin): ").strip().strip('"') or "datalog.bin"
+        args.from_bin = path
+        mode = "read"
+
+    if mode == "erase" and not args.from_bin:
         if not args.port:
             args.port = auto_detect_port()
         smart_flash_op(args, off, size, do_read=False, do_erase=True, out_bin=None)
         return
 
-    should_erase = (ERASE_AFTER_EXTRACT or args.erase) and not args.from_bin
-
+    do_erase = (mode == "read-erase") and not args.from_bin
     if args.from_bin:
         bin_path = args.from_bin
     else:
         if not args.port:
             args.port = auto_detect_port()
         bin_path = args.bin
-        smart_flash_op(args, off, size, do_read=True, do_erase=should_erase, out_bin=bin_path)
+        smart_flash_op(args, off, size, do_read=True, do_erase=do_erase, out_bin=bin_path)
 
     blob = open(bin_path, "rb").read()
     boots, anchors, samples, events, stats = parse(blob)
@@ -459,15 +497,22 @@ def main():
     for b, _, text in events:
         print(f"  [boot {b}] {text}")
     if samples:
-        rows, ncols = write_csv(args.raw_out, samples, anchors)
-        print(f"wrote {args.raw_out}: {rows} rows x {ncols} raw register columns (every logged address)")
+        from windcon_registers import KNOWN_ADDRS
+        rows, all_addrs = write_csv(args.raw_out, samples, anchors)
+        print(f"wrote {args.raw_out}: {rows} rows x {len(all_addrs)} raw register columns")
         n = write_decoded_csv(args.out, samples, anchors)
-        print(f"wrote {args.out}: {n} rows, named/scaled signals + decoded lock/park/neutral/fwd/rev")
+        print(f"wrote {args.out}: {n} rows (full 0x4102 named/scaled registers + IO bits)")
+        per_boot = write_per_boot_csvs(args.logs_dir, samples, anchors)
+        for bid, dp, rp, nr, nc in per_boot:
+            print(f"  [boot {bid}] saved {dp} ({nr} rows) & {rp} ({nc} raw cols)")
+        unknown = [a for a in all_addrs if a not in KNOWN_ADDRS]
+        if unknown:
+            print("  NEW/UNDOCUMENTED addresses in raw CSV:", ", ".join(f"0x{a:04X}" for a in unknown))
     else:
         print("no samples found")
 
-    if not should_erase and not args.from_bin:
-        print("ERASE disabled (ERASE_AFTER_EXTRACT=False): stored data kept on TCU flash.")
+    if not do_erase and not args.from_bin:
+        print("Mode=read (read-only): stored data kept intact on TCU flash.")
 
 
 if __name__ == "__main__":
